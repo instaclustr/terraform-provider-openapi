@@ -2792,7 +2792,10 @@ func TestUpdateIgnoredImmutableAttribute(t *testing.T) {
 		config := map[string]interface{}{immutableName: "newValueFromHCL", "int_property": 11}
 		plan := map[string]interface{}{immutableName: "priorValue", "int_property": 11}
 		assert.NoError(t, applyUpdateWithRaw(t, r, "id", attributes, config, plan, client))
-		payload := client.putPayloadReceived.(map[string]interface{})
+		payload, ok := client.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected a PUT payload but got %v", client.putPayloadReceived) {
+			return
+		}
 		assert.Equal(t, "priorValue", payload[immutableName])
 		assert.Equal(t, 11, payload["int_property"])
 	})
@@ -2802,7 +2805,11 @@ func TestUpdateIgnoredImmutableAttribute(t *testing.T) {
 		config := map[string]interface{}{immutableName: "newValueFromHCL", "int_property": 11}
 		plan := map[string]interface{}{immutableName: "priorValue", "int_property": 11}
 		assert.NoError(t, applyUpdateWithRaw(t, r, "id", attributes, config, plan, client))
-		assert.Equal(t, "consoleValue", client.putPayloadReceived.(map[string]interface{})[immutableName])
+		payload, ok := client.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected a PUT payload but got %v", client.putPayloadReceived) {
+			return
+		}
+		assert.Equal(t, "consoleValue", payload[immutableName])
 	})
 	t.Run("a non ignored immutable attribute that changes still aborts the update before the PUT", func(t *testing.T) {
 		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", immutableName: "oldValue", "int_property": float64(10)}}
