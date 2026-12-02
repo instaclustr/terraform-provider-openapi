@@ -1,0 +1,83 @@
+## What problem does this Pull Request solve?
+
+Jira (the issue tracker used for this fork): https://instaclustr.atlassian.net/browse/INS-45117 — Closes # (no GitHub issue)
+
+Customers (DoorDash, updating Kafka clusters) use `lifecycle { ignore_changes = [...] }` to stop Terraform from managing
+attributes that are also changed outside Terraform. The plan hides those attributes, but the update (PUT) was built from the
+raw HCL configuration, so ignored attributes were sent anyway with the configured value:
+
+- CMAPI rejected the update, blocking legitimate changes to other attributes, or
+- a change made in the Instaclustr console was silently reverted.
+
+### Change
+
+- `resourceFactory.update` reads the remote object once, before building the payload, and shares it with the immutable-fields
+  check (no extra API call).
+- `findIgnoredAttributePaths` compares the raw config with the raw plan (as `cty.Value`s, so null/unknown are never mistaken for
+  zero values) to detect ignored attributes: primitives, nested objects, lists of objects, lists of primitives,
+  `ignore_changes = all`, and non-computed attributes omitted from the HCL.
+- `overlayRemoteValues` sends the value the API currently holds for each ignored attribute, so console changes are preserved,
+  also with `-refresh=false`. If the API returns nothing (write-only, sensitive) the plan value is used.
+- The immutable-fields guard skips ignored attributes; `checkImmutableFields` keeps its signature.
+- Lists flagged `x-terraform-ignore-order`: equal items are matched first (a reorder is no difference), then each remaining
+  configured item is paired with the prior item sharing its unchanged attributes, so only the ignored attribute keeps the API
+  value. An item that cannot be paired falls back to the whole list, with a `[WARN]` naming it (values are never logged).
+- No behaviour change when `ignore_changes` is not used (covered by a test against the previous payload builder).
+- New "Terraform lifecycle ignore_changes" section in `docs/how_to.md`.
+
+No new dependencies, no new API calls, Go 1.17 compatible. Base branch is `feature/instaclustr-releases`.
+
+### How it was verified
+
+- Unit tests and gray-box e2e tests (real Terraform CLI + stub API) written first and failing for the expected reason before the fix.
+  No existing test was modified (insertions only).
+- Manual run with the real binary and a stub API, same scenario before and after:
+  - before: plan shows only `label`; PUT `{"label":"b","node_size":"large"}` overwrites the console value `xlarge`.
+  - after: same plan; `terraform apply -refresh=false` sends `{"label":"b","node_size":"xlarge"}`.
+- `make test` was not used: it runs `gofmt -s -w` on the whole tree and `go get -u golint`, which would reformat unrelated files and change dependencies. The equivalent gates were run by hand and are listed in `specs/INS-45117-lifecycle-ignore-changes/plan.md` (Complexity Tracking): `gofmt -l` on touched files, `go vet`, `go test` on all non-integration packages, `golint -set_exit_status` and the latest `gosec`.
+- `go vet`, `golint -set_exit_status`, `gofmt -l` clean. `gosec` (latest) reports no findings in the files this change touches;
+  the findings it does report are in untouched code (`openapi_v2_security.go:8` G101, `plugin_config.go:98` G706, `main.go:72`
+  G706, and the `examples/` programs).
+- `go test ./openapi/...` passes (331 top-level tests). e2e with a local Terraform 1.12.2: 34 pass when
+  `TestAcc_ProviderConfiguration_PluginExternalFile_GraphiteTelemetry` is skipped (`-skip`). That test pins Terraform 0.13.5
+  (no darwin/arm64 build), aborts the whole package, and fails identically on unmodified `HEAD`.
+- Against the PR base `feature/instaclustr-releases` the test files have insertions only (no existing test modified).
+
+### Notes for reviewers
+
+- Behavior (documented): for `x-terraform-ignore-order` lists of objects, each configured item is paired with the prior item
+  sharing its unchanged attributes, and only the ignored attribute keeps the API's current value. An item that cannot be paired
+  with exactly one prior item (or a list of a different size) keeps the API's whole list, with a warning that names the list.
+- Known limitation, not part of this change: the provider keeps an item that was modified outside Terraform at the end of the
+  list in the state (`processIgnoreOrderIfEnabled`), so the position used by `ignore_changes = [list[n]...]` can differ from the
+  configuration order until the ignored item is last.
+- Possible latent bug, out of scope, worth a separate ticket: `validateImmutableProperty` (`TypeObject` case) does
+  `localData.(map[string]interface{})` and panics when an optional nested object is missing from the state. Not touched here.
+- The second commit only adds the spec/plan/tasks documents under `specs/INS-45117-lifecycle-ignore-changes/`; drop it if the
+  repo does not want them.
+
+## Type of change
+
+- [ ] New feature (change that adds new functionality)
+- [x] Bug-fix (change that fixes current functionality)
+- [ ] Tech debt (enhances the current functionality)
+- [ ] New release (pumps the version)
+
+## Checklist
+
+- [x] I have read and followed the [CONTRIBUTING](https://github.com/dikhan/terraform-provider-api/blob/master/.github/CONTRIBUTING.md) guidelines
+- [x] I have added tests that prove my fix is effective or that my feature works
+- [ ] I have made sure code compiles correctly and all tests are passing by running `make test-all` — not run: with a newer Go than the project's, `make fmt` reformats unrelated files and `make lint` runs `go get -u`; the equivalent steps were run individually (see above)
+- [x] I have added/updated necessary documentation (if appropriate)
+- [x] I have added the following info to the title of the PR (pick the appropriate option for the type of change). This is important because the release notes will include this information.
+  - [ ] Feature Request: PRs related to feature requests should have in the title `[FeatureRequest: Issue #X] <PR Title>`
+  - [x] Bug Fixes: PRs related to bug fixes should have in the title `[BugFix: Issue #X] <PR Title>`
+  - [ ] Tech Debt: PRs related to technical debt should have in the title `[TechDebt: Issue #X] <PR Title>`
+  - [ ] New Release: PRs related to a new release should have in the title `[NewRelease] vX.Y.Z`
+
+## Checklist for Admins
+- [ ] Label is populated
+- [ ] PR is assigned to the corresponding project
+- [ ] PR has at least 1 reviewer and 1 assignee
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
