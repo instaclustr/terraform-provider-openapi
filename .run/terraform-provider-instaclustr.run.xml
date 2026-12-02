@@ -1,0 +1,17 @@
+<component name="ProjectRunConfigurationManager">
+  <configuration default="false" name="terraform-provider-instaclustr" type="GoApplicationRunConfiguration" factoryName="Go Application">
+    <module name="terraform-provider-openapi" />
+    <working_directory value="$PROJECT_DIR$" />
+    <go_parameters value="-o $USER_HOME$/tf-dev/plugins/terraform-provider-instaclustr" />
+    <parameters value="-debuggable" />
+    <envs>
+      <env name="OTF_PROVIDER_SOURCE_ADDRESS" value="registry.terraform.io/hashicorp/instaclustr" />
+      <env name="OTF_VAR_instaclustr_SWAGGER_URL" value="https://api.dev.instaclustr.com/cluster-management/v2/swagger-for-terraform.yaml" />
+    </envs>
+    <kind value="PACKAGE" />
+    <package value="github.com/dikhan/terraform-provider-openapi/v3" />
+    <directory value="$PROJECT_DIR$" />
+    <filePath value="$PROJECT_DIR$/main.go" />
+    <method v="2" />
+  </configuration>
+</component>
