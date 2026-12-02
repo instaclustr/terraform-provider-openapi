@@ -1096,8 +1096,14 @@ When the resource is updated (for instance, only `label` changes):
 Resources that do not use `ignore_changes` are not affected. Removing an attribute from `ignore_changes` makes Terraform manage it again,
 so the next plan shows the difference and the next apply sends the configured value.
 
-Limitation: for lists flagged with `x-terraform-ignore-order` that hold objects, ignored attributes of individual items are not
-detected when the list keeps the same number of items; only an ignored list of a different size (or the whole list) is.
+Lists flagged with `x-terraform-ignore-order` that hold objects (for example `ignore_changes = [data_centre[0].tag[1].value]`):
+items cannot be matched by position, so the provider pairs each configured item with the prior item that shares its unchanged
+attributes (for a tag, its `key`). Only the ignored attribute of that item keeps the API's current value, every other item and
+attribute of the list is sent as configured, and a reorder alone is not a difference. When an ignored item cannot be paired
+with exactly one prior item (for example both its `key` and its `value` are ignored, or the list has a different number of items
+in the configuration and in the plan), the API's current list is kept as a whole and a warning naming the list is logged.
+Because the provider keeps an item that was modified outside Terraform at the end of the list in the state, list the ignored
+item last: the index in `ignore_changes` refers to the position in your configuration.
 
 ##### <a name="propertyUseCasesSupport">Property use cases</a>
 
