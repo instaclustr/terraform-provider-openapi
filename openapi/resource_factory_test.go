@@ -2854,3 +2854,73 @@ func TestUpdateErrorsUnrelatedToIgnoredAttributesAreSurfaced(t *testing.T) {
 		}
 	})
 }
+
+// TestUpdateIgnoredAttributesInOrderInsensitiveLists (FR-005, US2/AC2, FR-004): an ignored attribute of an item of an order
+// insensitive list (data_centre[0].tag[0].value, the Kafka case) keeps the API's current list, while a changed sibling of
+// the outer item (node_size) is still sent, even when the API returns the outer items in another order.
+func TestUpdateIgnoredAttributesInOrderInsensitiveLists(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreOuterUnorderedProperty)
+	prior := map[string]string{"id": "id", "string_property": "a"}
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+	item := func(t *testing.T, payload map[string]interface{}, index int) map[string]interface{} {
+		return payload["data_centre"].([]interface{})[index].(map[string]interface{})
+	}
+
+	config := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+		map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "fromHCL"), tag("color", "purpose")}},
+		map[string]interface{}{"name": "dc2", "node_size": "small", "tag": []interface{}{tag("x", "1")}},
+	}}
+	// ignore_changes kept the prior tag value of dc1 in the plan, node_size large is the legitimate change
+	plan := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+		map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "prior"), tag("color", "purpose")}},
+		map[string]interface{}{"name": "dc2", "node_size": "small", "tag": []interface{}{tag("x", "1")}},
+	}}
+
+	t.Run("the changed sibling is sent and the ignored tag list keeps the API value, with the API returning the outer items in another order", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc2", "nodeSize": "small", "tag": []interface{}{tag("x", "1")}},
+			map[string]interface{}{"name": "dc1", "nodeSize": "xlarge", "tag": []interface{}{tag("age", "console"), tag("color", "purpose")}},
+		}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, []interface{}{tag("age", "console"), tag("color", "purpose")}, item(t, payload, 0)["tag"], "the tag list of dc1 comes from the matching remote item")
+		assert.Equal(t, []interface{}{tag("x", "1")}, item(t, payload, 1)["tag"], "dc2 is untouched")
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("only the ignored tag value keeps the API value: the other tag change and node_size are sent (FR-005, FR-004)", func(t *testing.T) {
+		itemConfig := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "fromHCL"), tag("color", "changed")}},
+		}}
+		itemPlan := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "prior"), tag("color", "changed")}},
+		}}
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "small", "tag": []interface{}{tag("color", "purpose"), tag("age", "console")}},
+		}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, itemConfig, itemPlan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, "large", item(t, payload, 0)["nodeSize"])
+		assert.Equal(t, []interface{}{tag("age", "console"), tag("color", "changed")}, item(t, payload, 0)["tag"])
+	})
+	t.Run("a reorder alone sends the configured lists untouched", func(t *testing.T) {
+		reordered := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+			plan["data_centre"].([]interface{})[1], plan["data_centre"].([]interface{})[0],
+		}}
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": []interface{}{tag("age", "console")}},
+		}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, reordered, plan, client))
+		assert.Equal(t, []interface{}{tag("x", "1")}, item(t, putPayload(t, client), 0)["tag"])
+	})
+}

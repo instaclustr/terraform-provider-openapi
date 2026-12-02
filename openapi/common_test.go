@@ -1,12 +1,15 @@
 package openapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"github.com/dikhan/terraform-provider-openapi/v3/openapi/openapierr"
 	"io/ioutil"
+	"log"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -1632,12 +1635,62 @@ func TestFindIgnoredAttributePathsNestedAndLists(t *testing.T) {
 			expected: []ignoredAttribute{{Path: []string{"unordered_tags"}, PlanValue: []interface{}{"a", "b"}}},
 		},
 		{
-			name: "ignore order list of objects with the same length is not inspected per index (documented limitation)",
+			name: "ignore order list of objects with the same length and no attribute shared with a prior item: the whole list is the fallback (FR-005)",
 			config: base(map[string]cty.Value{"unordered_items": list("unordered_items",
 				obj("unordered_items", map[string]cty.Value{"field": str("b")}))}),
 			plan: base(map[string]cty.Value{"unordered_items": list("unordered_items",
 				obj("unordered_items", map[string]cty.Value{"field": str("a")}))}),
+			expected: []ignoredAttribute{{Path: []string{"unordered_items"}}},
+		},
+		{
+			name: "ignore order list of objects with the same items in another order is not ignored",
+			config: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("a")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("b")}))}),
+			plan: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("b")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("a")}))}),
 			expected: nil,
+		},
+		{
+			name: "ignore order list of objects whose items only differ in a computed attribute is not ignored (regression, commit 7471de73)",
+			config: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("a")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("b")}))}),
+			plan: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("b"), "computed_field": str("x")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("a"), "computed_field": str("y")}))}),
+			expected: nil,
+		},
+		{
+			name: "ignore order list of objects: only the ignored attribute of the paired item is reported, the other items and attributes are not (FR-005)",
+			config: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("a"), "other": str("o1")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("new"), "other": str("o2")}))}),
+			plan: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("a"), "other": str("o1")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("prior"), "other": str("o2")}))}),
+			expected: []ignoredAttribute{{Path: []string{"unordered_items", "1", "field"}, PlanValue: "prior"}},
+		},
+		{
+			name: "ignore order list of objects: the paired items are found whatever their order, the path uses the configuration index",
+			config: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("new"), "other": str("o2")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("a"), "other": str("o1")}))}),
+			plan: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("a"), "other": str("o1")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("prior"), "other": str("o2")}))}),
+			expected: []ignoredAttribute{{Path: []string{"unordered_items", "0", "field"}, PlanValue: "prior"}},
+		},
+		{
+			name: "ignore order list of objects: two prior items tie for the ignored item, so the whole list is the fallback",
+			config: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("new"), "other": str("o")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("a"), "other": str("zz")}))}),
+			plan: base(map[string]cty.Value{"unordered_items": list("unordered_items",
+				obj("unordered_items", map[string]cty.Value{"field": str("x"), "other": str("o")}),
+				obj("unordered_items", map[string]cty.Value{"field": str("y"), "other": str("o")}))}),
+			expected: []ignoredAttribute{{Path: []string{"unordered_items"}}},
 		},
 		{
 			name: "ignore order list of objects with different lengths: the whole list is ignored",
@@ -1700,4 +1753,196 @@ func TestOverlayRemoteValuesNestedAndLists(t *testing.T) {
 		overlayRemoteValues(payload, map[string]interface{}{}, resourceSchema, []ignoredAttribute{{Path: []string{"tags"}, PlanValue: []interface{}{"a"}}})
 		assert.Equal(t, []interface{}{"a"}, payload["tags"])
 	})
+}
+
+// nested order-insensitive lists used by the INS-45117 tests of FR-005 (the Kafka data_centre/tag case)
+var ignoreInnerSchema = &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("key", "", false, false, nil),
+	newStringSchemaDefinitionPropertyWithDefaults("value", "", false, false, nil),
+}}
+var ignoreOuterUnorderedProperty = func() *SpecSchemaDefinitionProperty {
+	inner := newListSchemaDefinitionPropertyWithDefaults("tag", "", false, false, false, nil, TypeObject, ignoreInnerSchema)
+	inner.IgnoreItemsOrder = true
+	outerSchema := &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+		newStringSchemaDefinitionPropertyWithDefaults("name", "", false, false, nil),
+		newStringSchemaDefinitionPropertyWithDefaults("nodeSize", "", false, false, nil),
+		inner,
+	}}
+	p := newListSchemaDefinitionPropertyWithDefaults("data_centre", "", false, false, false, nil, TypeObject, outerSchema)
+	p.IgnoreItemsOrder = true
+	return p
+}()
+
+func TestFindIgnoredAttributePathsNestedOrderInsensitiveLists(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, ignoreOuterUnorderedProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	str := cty.StringVal
+	outerType := ty.AttributeType("data_centre").ElementType()
+	tagType := outerType.AttributeType("tag").ElementType()
+	tag := func(key, value string) cty.Value {
+		return testObjectValue(tagType, map[string]cty.Value{"key": str(key), "value": str(value)})
+	}
+	tags := func(items ...cty.Value) cty.Value { return cty.ListVal(items) }
+	dc := func(name, nodeSize string, tagList cty.Value) cty.Value {
+		return testObjectValue(outerType, map[string]cty.Value{"name": str(name), "node_size": str(nodeSize), "tag": tagList})
+	}
+	base := func(items ...cty.Value) cty.Value {
+		return testObjectValue(ty, map[string]cty.Value{"string_property": str("a"), "data_centre": cty.ListVal(items)})
+	}
+
+	testCases := []struct {
+		name     string
+		config   cty.Value
+		plan     cty.Value
+		expected []ignoredAttribute
+	}{
+		{
+			name:     "ignored tag value: only that attribute of that tag is ignored, the other tag and the outer item are not",
+			config:   base(dc("dc1", "large", tags(tag("age", "new"), tag("color", "purpose")))),
+			plan:     base(dc("dc1", "large", tags(tag("age", "old"), tag("color", "purpose")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre", "0", "tag", "0", "value"}, PlanValue: "old"}},
+		},
+		{
+			name:     "the changed sibling of the outer item is not reported (config and plan agree on node_size)",
+			config:   base(dc("dc1", "large", tags(tag("age", "same")))),
+			plan:     base(dc("dc1", "large", tags(tag("age", "same")))),
+			expected: nil,
+		},
+		{
+			name:     "outer items in another order with equal tags are not ignored",
+			config:   base(dc("dc1", "large", tags(tag("a", "1"))), dc("dc2", "small", tags(tag("b", "2")))),
+			plan:     base(dc("dc2", "small", tags(tag("b", "2"))), dc("dc1", "large", tags(tag("a", "1")))),
+			expected: nil,
+		},
+		{
+			name:     "outer items in another order: the ignored tag attribute is addressed with the configuration indexes",
+			config:   base(dc("dc1", "large", tags(tag("a", "new"))), dc("dc2", "small", tags(tag("b", "2")))),
+			plan:     base(dc("dc2", "small", tags(tag("b", "2"))), dc("dc1", "large", tags(tag("a", "old")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre", "0", "tag", "0", "value"}, PlanValue: "old"}},
+		},
+		{
+			name:     "ignored scalar attribute of the outer item: the item is paired by its other attributes and only that attribute is ignored",
+			config:   base(dc("dc1", "large", tags(tag("a", "1")))),
+			plan:     base(dc("dc1", "small", tags(tag("a", "1")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre", "0", "node_size"}, PlanValue: "small"}},
+		},
+		{
+			name:     "outer item sharing no attribute with a prior item: the whole outer list is the fallback",
+			config:   base(dc("dc1", "large", tags(tag("a", "1")))),
+			plan:     base(dc("other", "small", tags(tag("a", "1")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre"}}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, findIgnoredAttributePaths(tc.config, tc.plan, resourceSchema))
+		})
+	}
+}
+
+func TestOverlayRemoteValuesItemLevelInOrderInsensitiveLists(t *testing.T) {
+	resourceSchema := newTestSchema(ignoreStringProperty, ignoreUnorderedObjectsProperty, ignoreOuterUnorderedProperty).getSchemaDefinition()
+
+	t.Run("leaf list: only the ignored attribute of the item is replaced, the remote item is matched by its other attributes", func(t *testing.T) {
+		payload := map[string]interface{}{"unordered_items": []interface{}{
+			map[string]interface{}{"field": "a", "other": "o1"},
+			map[string]interface{}{"field": "fromConfig", "other": "o2"},
+		}}
+		remote := map[string]interface{}{"unordered_items": []interface{}{
+			map[string]interface{}{"field": "console", "other": "o2"},
+			map[string]interface{}{"field": "a", "other": "o1"},
+		}}
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"unordered_items", "1", "field"}, PlanValue: "prior"}})
+		items := payload["unordered_items"].([]interface{})
+		assert.Equal(t, "console", items[1].(map[string]interface{})["field"])
+		assert.Equal(t, map[string]interface{}{"field": "a", "other": "o1"}, items[0])
+	})
+	t.Run("nested lists: the tag attribute is replaced inside the matching outer item only", func(t *testing.T) {
+		payload := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": []interface{}{
+				map[string]interface{}{"key": "age", "value": "fromConfig"}, map[string]interface{}{"key": "color", "value": "changed"}}},
+		}}
+		remote := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "small", "tag": []interface{}{
+				map[string]interface{}{"key": "color", "value": "purpose"}, map[string]interface{}{"key": "age", "value": "console"}}},
+		}}
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"data_centre", "0", "tag", "0", "value"}, PlanValue: "old"}})
+		item := payload["data_centre"].([]interface{})[0].(map[string]interface{})
+		assert.Equal(t, "large", item["nodeSize"], "the changed sibling keeps its configured value")
+		assert.Equal(t, []interface{}{
+			map[string]interface{}{"key": "age", "value": "console"},
+			map[string]interface{}{"key": "color", "value": "changed"},
+		}, item["tag"], "the ignored value comes from the matching remote tag, the other tag keeps the configured value")
+	})
+}
+
+func TestOverlayRemoteValuesNestedOrderInsensitiveLists(t *testing.T) {
+	resourceSchema := newTestSchema(ignoreStringProperty, ignoreOuterUnorderedProperty).getSchemaDefinition()
+	tagList := func(items ...string) []interface{} {
+		result := []interface{}{}
+		for _, i := range items {
+			result = append(result, map[string]interface{}{"key": i, "value": "remote-" + i})
+		}
+		return result
+	}
+
+	t.Run("the inner list is replaced by the remote list, the sibling of the outer item keeps the configured value", func(t *testing.T) {
+		payload := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": []interface{}{map[string]interface{}{"key": "age", "value": "config"}}},
+		}}
+		remote := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": tagList("age")},
+		}}
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"data_centre", "0", "tag"}}})
+		item := payload["data_centre"].([]interface{})[0].(map[string]interface{})
+		assert.Equal(t, tagList("age"), item["tag"])
+		assert.Equal(t, "large", item["nodeSize"])
+	})
+	t.Run("the remote outer item is matched by its attributes, not by its index", func(t *testing.T) {
+		payload := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": []interface{}{map[string]interface{}{"key": "a", "value": "config"}}},
+			map[string]interface{}{"name": "dc2", "nodeSize": "small", "tag": []interface{}{}},
+		}}
+		remote := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc2", "nodeSize": "small", "tag": tagList("other")},
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": tagList("a")},
+		}}
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"data_centre", "0", "tag"}}})
+		assert.Equal(t, tagList("a"), payload["data_centre"].([]interface{})[0].(map[string]interface{})["tag"])
+		assert.Equal(t, []interface{}{}, payload["data_centre"].([]interface{})[1].(map[string]interface{})["tag"])
+	})
+	t.Run("no remote outer item matches: the payload is left as configured", func(t *testing.T) {
+		payload := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": []interface{}{map[string]interface{}{"key": "a", "value": "config"}}},
+		}}
+		remote := map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "unknown", "nodeSize": "huge", "tag": tagList("a")},
+		}}
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"data_centre", "0", "tag"}}})
+		assert.Equal(t, []interface{}{map[string]interface{}{"key": "a", "value": "config"}}, payload["data_centre"].([]interface{})[0].(map[string]interface{})["tag"])
+	})
+}
+
+func TestFindIgnoredAttributePathsLogsAWarningWhenTheWholeListIsIgnored(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, ignoreUnorderedObjectsProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	itemType := ty.AttributeType("unordered_items").ElementType()
+	item := func(field string) cty.Value {
+		return testObjectValue(itemType, map[string]cty.Value{"field": cty.StringVal(field)})
+	}
+	base := func(items ...cty.Value) cty.Value {
+		return testObjectValue(ty, map[string]cty.Value{"string_property": cty.StringVal("a"), "unordered_items": cty.ListVal(items)})
+	}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	ignored := findIgnoredAttributePaths(base(item("secretNew")), base(item("secretPrior")), resourceSchema)
+	assert.Equal(t, []ignoredAttribute{{Path: []string{"unordered_items"}}}, ignored)
+	assert.Contains(t, logged.String(), "[WARN]")
+	assert.Contains(t, logged.String(), "unordered_items", "the warning names the list")
+	assert.NotContains(t, logged.String(), "secretNew", "values are never logged")
+	assert.NotContains(t, logged.String(), "secretPrior", "values are never logged")
 }

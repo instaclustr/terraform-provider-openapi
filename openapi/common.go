@@ -469,10 +469,11 @@ func findIgnoredInList(path []string, property *SpecSchemaDefinitionProperty, co
 		return []ignoredAttribute{{Path: path, PlanValue: getTerraformConfigObject(planValue)}}
 	}
 	if len(configItems) != len(planItems) {
+		warnWholeListIgnored(path, "the list has a different number of items in the configuration and in the plan")
 		return []ignoredAttribute{{Path: path}}
 	}
 	if property.shouldIgnoreOrder() {
-		return nil
+		return findIgnoredInUnorderedObjects(path, property, configItems, planItems)
 	}
 	var ignored []ignoredAttribute
 	for index := range configItems {
@@ -481,6 +482,126 @@ func findIgnoredInList(path []string, property *SpecSchemaDefinitionProperty, co
 		}
 	}
 	return ignored
+}
+
+// findIgnoredInUnorderedObjects handles a list of objects flagged to ignore the items order and having the same length in
+// the configuration and in the plan. Items cannot be matched by position, so they are matched by their content:
+//   - items that are equal (computed and read-only attributes never count) are matched first, so a reorder is no difference;
+//   - each remaining configuration item is paired with the unmatched plan item that shares the most primitive attributes
+//     with it (at least one, and no other plan item may tie). The attributes that differ inside a pair are the ignored
+//     ones: Terraform core kept the prior value in the plan for them. The pair is inspected recursively, so ignored
+//     attributes of nested lists are reported the same way, and the path uses the item index of the configuration (the
+//     payload order);
+//   - when an item cannot be paired with exactly one prior item, the whole list is ignored as the fallback (FR-005), and a
+//     warning naming the list (never its values) is logged.
+func findIgnoredInUnorderedObjects(path []string, property *SpecSchemaDefinitionProperty, configItems, planItems []cty.Value) []ignoredAttribute {
+	itemSchema := property.SpecSchemaDefinition
+	if itemSchema == nil {
+		return nil
+	}
+	for index := range configItems {
+		if !isKnownObject(configItems[index]) || !isKnownObject(planItems[index]) {
+			return nil
+		}
+	}
+	planMatched := make([]bool, len(planItems))
+	pairedWith := make([]int, len(configItems))
+	for configIndex, configItem := range configItems {
+		pairedWith[configIndex] = -1
+		for planIndex, planItem := range planItems {
+			if !planMatched[planIndex] && len(findIgnoredInObject(nil, configItem, planItem, itemSchema)) == 0 {
+				planMatched[planIndex], pairedWith[configIndex] = true, planIndex
+				break
+			}
+		}
+	}
+	var ignored []ignoredAttribute
+	for configIndex, configItem := range configItems {
+		if pairedWith[configIndex] >= 0 {
+			continue
+		}
+		planIndex, ok := findUniquePlanItem(configItem, planItems, planMatched, itemSchema)
+		if !ok {
+			warnWholeListIgnored(path, "an ignored item cannot be paired with exactly one prior item")
+			return []ignoredAttribute{{Path: path}}
+		}
+		planMatched[planIndex], pairedWith[configIndex] = true, planIndex
+		ignored = append(ignored, findIgnoredInObject(appendPath(path, strconv.Itoa(configIndex)), configItem, planItems[planIndex], itemSchema)...)
+	}
+	return ignored
+}
+
+// findUniquePlanItem returns the unmatched plan item that shares the most primitive attributes with the configuration item.
+// It is only found when it shares at least one attribute and no other unmatched plan item shares as many.
+func findUniquePlanItem(configItem cty.Value, planItems []cty.Value, planMatched []bool, itemSchema *SpecSchemaDefinition) (int, bool) {
+	best, bestScore, tied := -1, 0, false
+	for planIndex, planItem := range planItems {
+		if planMatched[planIndex] {
+			continue
+		}
+		score := sharedPrimitiveAttributes(configItem, planItem, itemSchema)
+		switch {
+		case score > bestScore:
+			best, bestScore, tied = planIndex, score, false
+		case score == bestScore && score > 0:
+			tied = true
+		}
+	}
+	return best, best >= 0 && !tied
+}
+
+// sharedPrimitiveAttributes counts the primitive, non read-only attributes that are set to the same value in both items
+func sharedPrimitiveAttributes(configItem, planItem cty.Value, itemSchema *SpecSchemaDefinition) int {
+	shared := 0
+	for _, property := range itemSchema.Properties {
+		if !isPrimitivePropertyType(property) || property.isReadOnly() {
+			continue
+		}
+		name := property.GetTerraformCompliantPropertyName()
+		if !configItem.Type().HasAttribute(name) || !planItem.Type().HasAttribute(name) {
+			continue
+		}
+		configValue, planValue := configItem.GetAttr(name), planItem.GetAttr(name)
+		if configValue.IsKnown() && planValue.IsKnown() && !configValue.IsNull() && !planValue.IsNull() && configValue.RawEquals(planValue) {
+			shared++
+		}
+	}
+	return shared
+}
+
+// warnWholeListIgnored logs that a whole list keeps the API's value. Only the Terraform attribute path is logged, never values
+func warnWholeListIgnored(path []string, reason string) {
+	log.Printf("[WARN] lifecycle ignore_changes: the whole list '%s' keeps the value the API currently holds because %s", strings.Join(path, "."), reason)
+}
+
+// findMatchingRemoteItem returns the index of the remote item (API shape) that best matches the payload item, or -1. It is
+// used for lists that ignore the items order, where the item at the same index of the remote list is not necessarily the
+// same item. The score is the number of primitive attributes that are equal; attributes changed in the same apply (for
+// example node_size) therefore do not prevent a match as long as another attribute (for example name) still does. The
+// item at the given index wins a tie, and an item sharing no attribute at all is never a match.
+func findMatchingRemoteItem(payloadItem map[string]interface{}, index int, remoteItems []interface{}, itemSchema *SpecSchemaDefinition) int {
+	best, bestScore := -1, 0
+	for remoteIndex, remoteItem := range remoteItems {
+		remoteMap, ok := remoteItem.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		score := 0
+		for _, property := range itemSchema.Properties {
+			if !isPrimitivePropertyType(property) || property.isReadOnly() {
+				continue
+			}
+			payloadValue, inPayload := payloadItem[property.Name]
+			remoteValue, inRemote := remoteMap[property.Name]
+			if inPayload && inRemote && fmt.Sprint(payloadValue) == fmt.Sprint(remoteValue) {
+				score++
+			}
+		}
+		if score > bestScore || (score == bestScore && score > 0 && remoteIndex == index) {
+			best, bestScore = remoteIndex, score
+		}
+	}
+	return best
 }
 
 // listItems returns the items of a known terraform list, or nothing for null values and other types
@@ -598,8 +719,14 @@ func overlayRemoteValue(payload map[string]interface{}, remote map[string]interf
 		return
 	}
 	var nestedRemote map[string]interface{}
-	if remoteList, ok := remote[property.Name].([]interface{}); ok && index < len(remoteList) {
-		nestedRemote, _ = remoteList[index].(map[string]interface{})
+	if remoteList, ok := remote[property.Name].([]interface{}); ok {
+		remoteIndex := index
+		if property.shouldIgnoreOrder() {
+			remoteIndex = findMatchingRemoteItem(nestedPayload, index, remoteList, property.SpecSchemaDefinition)
+		}
+		if remoteIndex >= 0 && remoteIndex < len(remoteList) {
+			nestedRemote, _ = remoteList[remoteIndex].(map[string]interface{})
+		}
 	}
 	overlayRemoteValue(nestedPayload, nestedRemote, property.SpecSchemaDefinition, rest[1:], planValue)
 }

@@ -255,3 +255,294 @@ func TestAcc_IgnoreChangesOnlyIgnoredAttributeDiffers(t *testing.T) {
 		},
 	})
 }
+
+// TestAcc_IgnoreChangesOrderInsensitiveLists covers FR-005 for lists flagged x-terraform-ignore-order (the Kafka
+// data_centre/tag case). Ignoring data_centre[0].tag[0].value keeps the API's current tag list while the changed sibling
+// data_centre[0].node_size is still sent. A reorder alone is covered by the unit tests: Terraform core applies the index of
+// ignore_changes to the configured order, so a reordered configuration changes what data_centre[0].tag[0] refers to.
+func TestAcc_IgnoreChangesOrderInsensitiveLists(t *testing.T) {
+	swagger := getFileContents(t, "data/gray_box_test_data/ignore-changes-ignore-order/openapi.yaml")
+	api := &ignoreChangesAPI{}
+	apiServer := httptest.NewServer(api.handler(t))
+	apiHost := apiServer.URL[7:]
+	swaggerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fmt.Sprintf(swagger, apiHost)))
+	}))
+	stage1 := getFileContents(t, "data/gray_box_test_data/ignore-changes-ignore-order/test_stage_1.tf")
+	stage2 := getFileContents(t, "data/gray_box_test_data/ignore-changes-ignore-order/test_stage_2.tf")
+
+	p := openapi.ProviderOpenAPI{ProviderName: providerName}
+	provider, err := p.CreateSchemaProviderFromServiceConfiguration(&openapi.ServiceConfigStub{SwaggerURL: swaggerServer.URL})
+	assert.NoError(t, err)
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerServer.URL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: stage1},
+			{
+				// someone changes the tag in the console, outside Terraform
+				PreConfig: func() {
+					api.changeOutsideTerraform("data_centre", []interface{}{map[string]interface{}{
+						"name": "dc1", "node_size": "small",
+						"tag": []interface{}{
+							map[string]interface{}{"key": "age", "value": "console"},
+							map[string]interface{}{"key": "color", "value": "purpose"},
+						},
+					}})
+				},
+				Config: stage2,
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1)
+					expected := map[string]interface{}{
+						"label": "b",
+						"data_centre": []interface{}{map[string]interface{}{
+							"name": "dc1", "node_size": "large",
+							"tag": []interface{}{
+								map[string]interface{}{"key": "age", "value": "console"},
+								map[string]interface{}{"key": "color", "value": "purpose"},
+							},
+						}},
+					}
+					assert.Equal(t, expected, api.puts[0], "the ignored tag list keeps the API value, the sibling node_size is updated")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesOrderInsensitiveListsReorder: tags that are only reordered in the configuration are no difference,
+// so the update must send the configured tags (not replace them with the API's list) together with the changed node_size,
+// while the ignored label keeps the API value.
+func TestAcc_IgnoreChangesOrderInsensitiveListsReorder(t *testing.T) {
+	swagger := getFileContents(t, "data/gray_box_test_data/ignore-changes-ignore-order/openapi.yaml")
+	api := &ignoreChangesAPI{}
+	apiServer := httptest.NewServer(api.handler(t))
+	apiHost := apiServer.URL[7:]
+	swaggerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fmt.Sprintf(swagger, apiHost)))
+	}))
+	stage1 := getFileContents(t, "data/gray_box_test_data/ignore-changes-ignore-order/test_reorder_stage_1.tf")
+	stage2 := getFileContents(t, "data/gray_box_test_data/ignore-changes-ignore-order/test_reorder_stage_2.tf")
+
+	p := openapi.ProviderOpenAPI{ProviderName: providerName}
+	provider, err := p.CreateSchemaProviderFromServiceConfiguration(&openapi.ServiceConfigStub{SwaggerURL: swaggerServer.URL})
+	assert.NoError(t, err)
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerServer.URL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: stage1},
+			{
+				Config: stage2,
+				Check: func(s *terraform.State) error {
+					if !assert.Len(t, api.puts, 1) {
+						return nil
+					}
+					dataCentre := api.puts[0]["data_centre"].([]interface{})[0].(map[string]interface{})
+					assert.Equal(t, "a", api.puts[0]["label"], "the ignored label keeps the API value")
+					assert.Equal(t, "large", dataCentre["node_size"], "the changed sibling is sent")
+					assert.Equal(t, []interface{}{
+						map[string]interface{}{"key": "color", "value": "purpose"},
+						map[string]interface{}{"key": "age", "value": "old"},
+					}, dataCentre["tag"], "a reorder alone is not a difference: the tags are not replaced by the API list")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// newOrderInsensitiveListsProvider starts the stub API for one of the ignore-changes-ignore-order* swagger documents
+func newOrderInsensitiveListsProvider(t *testing.T, dataDir string) (*ignoreChangesAPI, *schema.Provider, string) {
+	swagger := getFileContents(t, "data/gray_box_test_data/"+dataDir+"/openapi.yaml")
+	api := &ignoreChangesAPI{}
+	apiServer := httptest.NewServer(api.handler(t))
+	apiHost := apiServer.URL[7:]
+	swaggerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fmt.Sprintf(swagger, apiHost)))
+	}))
+	p := openapi.ProviderOpenAPI{ProviderName: providerName}
+	provider, err := p.CreateSchemaProviderFromServiceConfiguration(&openapi.ServiceConfigStub{SwaggerURL: swaggerServer.URL})
+	assert.NoError(t, err)
+	return api, provider, swaggerServer.URL
+}
+
+func tagValues(key, value string) map[string]interface{} {
+	return map[string]interface{}{"key": key, "value": value}
+}
+
+// TestAcc_IgnoreChangesOrderInsensitiveListsDifferentLengths: ignoring the whole tag list while the configuration holds
+// more tags than the API keeps the API's tag list (the lengths differ).
+func TestAcc_IgnoreChangesOrderInsensitiveListsDifferentLengths(t *testing.T) {
+	dir := "ignore-changes-ignore-order"
+	api, provider, swaggerURL := newOrderInsensitiveListsProvider(t, dir)
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_stage_1.tf")},
+			{
+				PreConfig: func() {
+					api.changeOutsideTerraform("data_centre", []interface{}{map[string]interface{}{
+						"name": "dc1", "node_size": "small",
+						"tag": []interface{}{tagValues("age", "console"), tagValues("color", "purpose")},
+					}})
+				},
+				Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_length_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					if !assert.Len(t, api.puts, 1) {
+						return nil
+					}
+					dataCentre := api.puts[0]["data_centre"].([]interface{})[0].(map[string]interface{})
+					assert.Equal(t, "b", api.puts[0]["label"])
+					assert.Equal(t, []interface{}{tagValues("age", "console"), tagValues("color", "purpose")}, dataCentre["tag"],
+						"the API tag list is kept, the third configured tag is not sent")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesOrderInsensitiveListsLeaf: an order-insensitive list that is not nested in another list. Ignoring
+// one attribute of one item keeps the API's current value for that attribute only; the other tag change is sent in the
+// same apply and the plan is empty afterwards (spec FR-005).
+func TestAcc_IgnoreChangesOrderInsensitiveListsLeaf(t *testing.T) {
+	dir := "ignore-changes-ignore-order-leaf"
+	api, provider, swaggerURL := newOrderInsensitiveListsProvider(t, dir)
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_stage_1.tf")},
+			{
+				PreConfig: func() {
+					api.changeOutsideTerraform("tag", []interface{}{tagValues("age", "console"), tagValues("color", "purpose")})
+				},
+				Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					if !assert.Len(t, api.puts, 1) {
+						return nil
+					}
+					assert.Equal(t, "b", api.puts[0]["label"], "the non-ignored attribute outside the list is still updated")
+					assert.Equal(t, []interface{}{tagValues("color", "changedInHCL"), tagValues("age", "console")}, api.puts[0]["tag"],
+						"only the ignored age value keeps the API value, the color change is sent")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesOrderInsensitiveListsOwnAttribute: node_size, an attribute of the data_centre item itself, is
+// ignored. The item is paired with the prior one by its name, so only node_size keeps the API value and the tag change
+// made in the same apply is sent.
+func TestAcc_IgnoreChangesOrderInsensitiveListsOwnAttribute(t *testing.T) {
+	dir := "ignore-changes-ignore-order"
+	api, provider, swaggerURL := newOrderInsensitiveListsProvider(t, dir)
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_stage_1.tf")},
+			{
+				PreConfig: func() {
+					api.changeOutsideTerraform("data_centre", []interface{}{map[string]interface{}{
+						"name": "dc1", "node_size": "console-size",
+						"tag": []interface{}{tagValues("age", "old"), tagValues("color", "purpose")},
+					}})
+				},
+				Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_scalar_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					if !assert.Len(t, api.puts, 1) {
+						return nil
+					}
+					dataCentre := api.puts[0]["data_centre"].([]interface{})[0].(map[string]interface{})
+					assert.Equal(t, "b", api.puts[0]["label"])
+					assert.Equal(t, "console-size", dataCentre["node_size"], "the ignored node_size keeps the API value")
+					assert.Equal(t, []interface{}{tagValues("age", "newTag"), tagValues("color", "purpose")}, dataCentre["tag"],
+						"the tag change is sent, only node_size is kept")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesOrderInsensitiveListsUnpairableItem: the ignored tag shares no attribute with a prior tag (both its
+// key and its value are ignored), so it cannot be paired and the whole list keeps the API value as the fallback.
+func TestAcc_IgnoreChangesOrderInsensitiveListsUnpairableItem(t *testing.T) {
+	dir := "ignore-changes-ignore-order-leaf"
+	api, provider, swaggerURL := newOrderInsensitiveListsProvider(t, dir)
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_stage_1.tf")},
+			{
+				PreConfig: func() {
+					api.changeOutsideTerraform("tag", []interface{}{tagValues("age", "console"), tagValues("color", "purpose")})
+				},
+				Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_unpairable_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					if !assert.Len(t, api.puts, 1) {
+						return nil
+					}
+					assert.Equal(t, "b", api.puts[0]["label"])
+					assert.Equal(t, []interface{}{tagValues("age", "console"), tagValues("color", "purpose")}, api.puts[0]["tag"],
+						"the ignored tag cannot be paired, so the whole list keeps the API value")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesOrderInsensitiveListsComputedAttribute (FR-007): a computed attribute the API adds to every item
+// (tag_id) is no difference, so the configured list is sent as configured and not replaced by the API's list.
+func TestAcc_IgnoreChangesOrderInsensitiveListsComputedAttribute(t *testing.T) {
+	dir := "ignore-changes-ignore-order-leaf"
+	api, provider, swaggerURL := newOrderInsensitiveListsProvider(t, dir)
+	withID := func(key, value, id string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value, "tag_id": id}
+	}
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_stage_1.tf")},
+			{
+				PreConfig: func() {
+					api.changeOutsideTerraform("tag", []interface{}{withID("age", "old", "t1"), withID("color", "purpose", "t2")})
+				},
+				Config: getFileContents(t, "data/gray_box_test_data/"+dir+"/test_computed_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					if !assert.Len(t, api.puts, 1) {
+						return nil
+					}
+					assert.Equal(t, "b", api.puts[0]["label"])
+					assert.Equal(t, []interface{}{tagValues("age", "old"), tagValues("color", "purpose")}, api.puts[0]["tag"],
+						"the configured tags are sent, without the computed tag_id the API added")
+					return nil
+				},
+			},
+		},
+	})
+}
