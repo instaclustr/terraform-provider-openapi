@@ -1105,6 +1105,14 @@ in the configuration and in the plan), the API's current list is kept as a whole
 Because the provider keeps an item that was modified outside Terraform at the end of the list in the state, list the ignored
 item last: the index in `ignore_changes` refers to the position in your configuration.
 
+Several data centres (or any other items of such a list): list each index you want to ignore, because Terraform does not accept
+`[*]` in `ignore_changes`. For example `ignore_changes = [data_centre[0].node_size, data_centre[1].node_size]` keeps the API's
+`node_size` of each data centre, and `ignore_changes = [data_centre[1]]` keeps the API's version of every attribute of the second
+data centre (its tags included) that differs between the configuration and the plan, while the other data centres still
+receive their configured changes in the same apply. Each index is paired with its own prior item (for a data centre, by its
+unchanged attributes such as `name`). If an item cannot be paired, for example because its `name` was also changed, the API's
+whole `data_centre` list is kept and a single warning naming the list is logged.
+
 ##### <a name="propertyUseCasesSupport">Property use cases</a>
 
 Properties can be defined with different behaviours and constraints. As far as properties for definitions go, the following 

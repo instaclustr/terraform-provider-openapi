@@ -2924,3 +2924,81 @@ func TestUpdateIgnoredAttributesInOrderInsensitiveLists(t *testing.T) {
 		assert.Equal(t, []interface{}{tag("x", "1")}, item(t, putPayload(t, client), 0)["tag"])
 	})
 }
+
+// TestUpdateIgnoredAttributesMultipleDataCentres covers INS-45117 FR-012 and FR-013 through update().
+func TestUpdateIgnoredAttributesMultipleDataCentres(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreOuterUnorderedProperty)
+	prior := map[string]string{"id": "id", "string_property": "a"}
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	dc := func(name, nodeSize string, tags ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, tg := range tags {
+			list = append(list, tg)
+		}
+		return map[string]interface{}{"name": name, "node_size": nodeSize, "tag": list}
+	}
+	remoteDC := func(name, nodeSize string, tags ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, tg := range tags {
+			list = append(list, tg)
+		}
+		return map[string]interface{}{"name": name, "nodeSize": nodeSize, "tag": list}
+	}
+	resource := func(items ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, i := range items {
+			list = append(list, i)
+		}
+		return map[string]interface{}{"string_property": "a", "data_centre": list}
+	}
+	remote := func(items ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, i := range items {
+			list = append(list, i)
+		}
+		return map[string]interface{}{"id": "id", "string_property": "a", "data_centre": list}
+	}
+	putItems := func(t *testing.T, c *clientOpenAPIStub) []interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload["data_centre"].([]interface{})
+	}
+	asMap := func(i interface{}) map[string]interface{} { return i.(map[string]interface{}) }
+
+	t.Run("dc2 is ignored and drifted, dc1 changes: dc1 sends the new size and dc2 the API size (FR-012)", func(t *testing.T) {
+		config := resource(dc("dc1", "newSize", tag("a", "1")), dc("dc2", "fromHCL", tag("b", "2")))
+		plan := resource(dc("dc1", "oldSize", tag("a", "1")), dc("dc2", "prior", tag("b", "2")))
+		client := &clientOpenAPIStub{responsePayload: remote(remoteDC("dc1", "oldSize", tag("a", "1")), remoteDC("dc2", "console", tag("b", "2")))}
+		plan["data_centre"].([]interface{})[0].(map[string]interface{})["node_size"] = "newSize" // dc1 is not ignored: the plan holds the new value
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		items := putItems(t, client)
+		assert.Equal(t, "newSize", asMap(items[0])["nodeSize"])
+		assert.Equal(t, "console", asMap(items[1])["nodeSize"])
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("both node_size are ignored: each keeps its own API value and a tag change on dc1 is still sent (FR-013)", func(t *testing.T) {
+		config := resource(dc("dc1", "fromHCL1", tag("a", "changed")), dc("dc2", "fromHCL2", tag("b", "2")))
+		plan := resource(dc("dc1", "prior1", tag("a", "changed")), dc("dc2", "prior2", tag("b", "2")))
+		client := &clientOpenAPIStub{responsePayload: remote(remoteDC("dc2", "console2", tag("b", "2")), remoteDC("dc1", "console1", tag("a", "old")))}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		items := putItems(t, client)
+		assert.Equal(t, "console1", asMap(items[0])["nodeSize"])
+		assert.Equal(t, []interface{}{tag("a", "changed")}, asMap(items[0])["tag"])
+		assert.Equal(t, "console2", asMap(items[1])["nodeSize"])
+	})
+	t.Run("dc2 cannot be paired: the API's whole data_centre list is sent (fallback, FR-013)", func(t *testing.T) {
+		config := resource(dc("dc1", "fromHCL1", tag("a", "1")), dc("renamed", "fromHCL2", tag("b", "2")))
+		plan := resource(dc("dc1", "prior1", tag("a", "1")), dc("dc2", "prior2", tag("b", "2")))
+		client := &clientOpenAPIStub{responsePayload: remote(remoteDC("dc1", "console1", tag("a", "1")), remoteDC("dc2", "console2", tag("b", "2")))}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		items := putItems(t, client)
+		assert.Len(t, items, 2)
+		assert.Equal(t, "dc2", asMap(items[1])["name"])
+		assert.Equal(t, "console2", asMap(items[1])["nodeSize"])
+	})
+}

@@ -546,3 +546,134 @@ func TestAcc_IgnoreChangesOrderInsensitiveListsComputedAttribute(t *testing.T) {
 		},
 	})
 }
+
+// TestAcc_IgnoreChangesMultiDataCentre covers INS-45117 FR-012 and FR-013: a resource with two data centres where whole
+// items or the same attribute of several items are listed in ignore_changes by their configured index.
+func TestAcc_IgnoreChangesMultiDataCentre(t *testing.T) {
+	dir := "data/gray_box_test_data/ignore-changes-multi-data-centre/"
+	swagger := getFileContents(t, dir+"openapi.yaml")
+	api := &ignoreChangesAPI{}
+	apiServer := httptest.NewServer(api.handler(t))
+	apiHost := apiServer.URL[7:]
+	swaggerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fmt.Sprintf(swagger, apiHost)))
+	}))
+	stage1 := getFileContents(t, dir+"test_stage_1.tf")
+	stage2 := getFileContents(t, dir+"test_stage_2.tf")
+	stage3 := getFileContents(t, dir+"test_stage_3.tf")
+	stage4 := getFileContents(t, dir+"test_stage_4.tf")
+
+	p := openapi.ProviderOpenAPI{ProviderName: providerName}
+	provider, err := p.CreateSchemaProviderFromServiceConfiguration(&openapi.ServiceConfigStub{SwaggerURL: swaggerServer.URL})
+	assert.NoError(t, err)
+
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	dc := func(name, nodeSize string, tags ...interface{}) map[string]interface{} {
+		return map[string]interface{}{"name": name, "node_size": nodeSize, "tag": tags}
+	}
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerServer.URL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: stage1},
+			{
+				// someone changes the second data centre in the console, outside Terraform
+				PreConfig: func() {
+					api.changeOutsideTerraform("data_centre", []interface{}{
+						dc("dc1", "small", tag("age", "old")),
+						dc("dc2", "console", tag("x", "console")),
+					})
+				},
+				Config: stage2,
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1)
+					expected := map[string]interface{}{
+						"label": "b",
+						"data_centre": []interface{}{
+							dc("dc1", "large", tag("age", "old")),
+							dc("dc2", "console", tag("x", "console")),
+						},
+					}
+					assert.Equal(t, expected, api.puts[0], "data_centre[0] gets its change, data_centre[1] keeps the API version")
+					return nil
+				},
+			},
+			{
+				Config: stage3,
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1, "every difference is ignored, so no further update is sent")
+					return nil
+				},
+			},
+			{
+				Config: stage4,
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 2)
+					expected := map[string]interface{}{
+						"label": "c",
+						"data_centre": []interface{}{
+							dc("dc1", "large", tag("age", "new")),
+							dc("dc2", "console", tag("x", "console")),
+						},
+					}
+					assert.Equal(t, expected, api.puts[1], "each node_size keeps its own API value, the tag change and the label are sent")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesMultiDataCentreUnpairable: an ignored data centre that cannot be paired with exactly one prior
+// item (FR-013) makes the whole data_centre list keep the API's version, with a warning, instead of guessing.
+func TestAcc_IgnoreChangesMultiDataCentreUnpairable(t *testing.T) {
+	dir := "data/gray_box_test_data/ignore-changes-multi-data-centre/"
+	swagger := getFileContents(t, dir+"openapi.yaml")
+	api := &ignoreChangesAPI{}
+	apiServer := httptest.NewServer(api.handler(t))
+	apiHost := apiServer.URL[7:]
+	swaggerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(fmt.Sprintf(swagger, apiHost)))
+	}))
+	stage1 := getFileContents(t, dir+"test_stage_1.tf")
+	stage2 := getFileContents(t, dir+"test_unpairable_stage_2.tf")
+
+	p := openapi.ProviderOpenAPI{ProviderName: providerName}
+	provider, err := p.CreateSchemaProviderFromServiceConfiguration(&openapi.ServiceConfigStub{SwaggerURL: swaggerServer.URL})
+	assert.NoError(t, err)
+
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	dc := func(name, nodeSize string, tags ...interface{}) map[string]interface{} {
+		return map[string]interface{}{"name": name, "node_size": nodeSize, "tag": tags}
+	}
+
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerServer.URL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: stage1},
+			{
+				Config: stage2,
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1)
+					assert.Equal(t, []interface{}{
+						dc("dc1", "small", tag("age", "old")),
+						dc("dc2", "small", tag("x", "1")),
+					}, api.puts[0]["data_centre"], "the API's whole data_centre list is sent")
+					return nil
+				},
+				// the change of the first data centre shown in the plan is not sent: the documented whole-list exception
+				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}

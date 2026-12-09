@@ -1946,3 +1946,128 @@ func TestFindIgnoredAttributePathsLogsAWarningWhenTheWholeListIsIgnored(t *testi
 	assert.NotContains(t, logged.String(), "secretNew", "values are never logged")
 	assert.NotContains(t, logged.String(), "secretPrior", "values are never logged")
 }
+
+// TestFindIgnoredAttributePathsMultipleDataCentres covers INS-45117 FR-012 and FR-013: several items of an
+// order-insensitive list, ignored independently by their configured index.
+func TestFindIgnoredAttributePathsMultipleDataCentres(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, ignoreOuterUnorderedProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	str := cty.StringVal
+	outerType := ty.AttributeType("data_centre").ElementType()
+	tagType := outerType.AttributeType("tag").ElementType()
+	tag := func(key, value string) cty.Value {
+		return testObjectValue(tagType, map[string]cty.Value{"key": str(key), "value": str(value)})
+	}
+	tags := func(items ...cty.Value) cty.Value { return cty.ListVal(items) }
+	dc := func(name, nodeSize string, tagList cty.Value) cty.Value {
+		return testObjectValue(outerType, map[string]cty.Value{"name": str(name), "node_size": str(nodeSize), "tag": tagList})
+	}
+	base := func(items ...cty.Value) cty.Value {
+		return testObjectValue(ty, map[string]cty.Value{"string_property": str("a"), "data_centre": cty.ListVal(items)})
+	}
+
+	testCases := []struct {
+		name     string
+		config   cty.Value
+		plan     cty.Value
+		expected []ignoredAttribute
+	}{
+		{
+			name:     "only the second data centre has an ignored attribute: only index 1 is reported",
+			config:   base(dc("dc1", "large", tags(tag("a", "1"))), dc("dc2", "fromHCL", tags(tag("b", "2")))),
+			plan:     base(dc("dc1", "large", tags(tag("a", "1"))), dc("dc2", "prior", tags(tag("b", "2")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior"}},
+		},
+		{
+			name:   "the same attribute is ignored on both data centres: each index is its own path (FR-013)",
+			config: base(dc("dc1", "fromHCL1", tags(tag("a", "1"))), dc("dc2", "fromHCL2", tags(tag("b", "2")))),
+			plan:   base(dc("dc1", "prior1", tags(tag("a", "1"))), dc("dc2", "prior2", tags(tag("b", "2")))),
+			expected: []ignoredAttribute{
+				{Path: []string{"data_centre", "0", "node_size"}, PlanValue: "prior1"},
+				{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior2"},
+			},
+		},
+		{
+			name:   "a whole data centre is ignored: every attribute that differs, nested tag included, is reported, the other data centre is not (FR-012)",
+			config: base(dc("dc1", "changed", tags(tag("a", "1"))), dc("dc2", "fromHCL", tags(tag("b", "fromHCL")))),
+			plan:   base(dc("dc1", "prior1", tags(tag("a", "1"))), dc("dc2", "prior2", tags(tag("b", "prior")))),
+			expected: []ignoredAttribute{
+				{Path: []string{"data_centre", "0", "node_size"}, PlanValue: "prior1"},
+				{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior2"},
+				{Path: []string{"data_centre", "1", "tag", "0", "value"}, PlanValue: "prior"},
+			},
+		},
+		{
+			name:     "the plan lists the data centres in another order: the path uses the configuration index",
+			config:   base(dc("dc2", "fromHCL", tags(tag("b", "2"))), dc("dc1", "large", tags(tag("a", "1")))),
+			plan:     base(dc("dc1", "large", tags(tag("a", "1"))), dc("dc2", "prior", tags(tag("b", "2")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre", "0", "node_size"}, PlanValue: "prior"}},
+		},
+		{
+			name:     "an ignored data centre shares no attribute with a prior one: one whole-list fallback, not one per index (FR-013)",
+			config:   base(dc("dc1", "fromHCL1", tags(tag("a", "1"))), dc("renamed", "fromHCL2", tags(tag("b", "2")))),
+			plan:     base(dc("dc1", "prior1", tags(tag("a", "1"))), dc("dc2", "prior2", tags(tag("b", "2")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre"}}},
+		},
+		{
+			name:     "three data centres, only the middle one is ignored",
+			config:   base(dc("dc1", "changed", tags(tag("a", "1"))), dc("dc2", "fromHCL", tags(tag("b", "2"))), dc("dc3", "changed3", tags(tag("c", "3")))),
+			plan:     base(dc("dc1", "changed", tags(tag("a", "1"))), dc("dc2", "prior", tags(tag("b", "2"))), dc("dc3", "changed3", tags(tag("c", "3")))),
+			expected: []ignoredAttribute{{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior"}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tc.expected, findIgnoredAttributePaths(tc.config, tc.plan, resourceSchema))
+		})
+	}
+}
+
+func TestOverlayRemoteValuesMultipleDataCentres(t *testing.T) {
+	resourceSchema := newTestSchema(ignoreStringProperty, ignoreOuterUnorderedProperty).getSchemaDefinition()
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	payloadWith := func() map[string]interface{} {
+		return map[string]interface{}{"data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "fromHCL1", "tag": []interface{}{tag("a", "fromHCL")}},
+			map[string]interface{}{"name": "dc2", "nodeSize": "fromHCL2", "tag": []interface{}{tag("b", "2")}},
+		}}
+	}
+	// the API returns the data centres in the opposite order
+	remote := map[string]interface{}{"data_centre": []interface{}{
+		map[string]interface{}{"name": "dc2", "nodeSize": "api2", "tag": []interface{}{tag("b", "2")}},
+		map[string]interface{}{"name": "dc1", "nodeSize": "api1", "tag": []interface{}{tag("a", "api")}},
+	}}
+	item := func(payload map[string]interface{}, index int) map[string]interface{} {
+		return payload["data_centre"].([]interface{})[index].(map[string]interface{})
+	}
+
+	t.Run("an ignored path on the second data centre leaves the first untouched, whatever the order of the API list", func(t *testing.T) {
+		payload := payloadWith()
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior"}})
+		assert.Equal(t, "fromHCL1", item(payload, 0)["nodeSize"])
+		assert.Equal(t, "api2", item(payload, 1)["nodeSize"])
+	})
+	t.Run("two ignored paths on the same list are both applied, each from its own remote item (FR-013)", func(t *testing.T) {
+		payload := payloadWith()
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{
+			{Path: []string{"data_centre", "0", "node_size"}, PlanValue: "prior1"},
+			{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior2"},
+		})
+		assert.Equal(t, "api1", item(payload, 0)["nodeSize"])
+		assert.Equal(t, "api2", item(payload, 1)["nodeSize"])
+	})
+	t.Run("a whole data centre and an attribute of another one (FR-012)", func(t *testing.T) {
+		payload := payloadWith()
+		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{
+			{Path: []string{"data_centre", "0", "node_size"}, PlanValue: "prior1"},
+			{Path: []string{"data_centre", "0", "tag", "0", "value"}, PlanValue: "prior"},
+			{Path: []string{"data_centre", "1", "node_size"}, PlanValue: "prior2"},
+		})
+		assert.Equal(t, "api1", item(payload, 0)["nodeSize"])
+		assert.Equal(t, []interface{}{tag("a", "api")}, item(payload, 0)["tag"])
+		assert.Equal(t, "api2", item(payload, 1)["nodeSize"])
+	})
+}
