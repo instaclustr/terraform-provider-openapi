@@ -1,6 +1,7 @@
 package openapi
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
@@ -8,7 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 
 	. "github.com/smartystreets/goconvey/convey"
 )
@@ -998,4 +1002,85 @@ func newTestWriter() *logWriter {
 func (w *logWriter) Write(p []byte) (n int, err error) {
 	w.written = w.written + string(p)
 	return 0, nil
+}
+
+// TestProviderLogsEngineVersionOnce covers specs/001-log-engine-version (FR-001, FR-007): creating the schema provider writes
+// the engine version at debug level, once per provider start even if the creation function is called again.
+func TestProviderLogsEngineVersionOnce(t *testing.T) {
+	swagger := `swagger: "2.0"
+host: "localhost:8443"
+basePath: "/api"
+schemes:
+- "https"
+paths:
+  /v1/cdns:
+    post:
+      x-terraform-resource-name: "cdn"
+      parameters:
+      - in: "body"
+        name: "body"
+        required: true
+        schema:
+          $ref: "#/definitions/ContentDeliveryNetworkV1"
+      responses:
+        201:
+          schema:
+            $ref: "#/definitions/ContentDeliveryNetworkV1"
+  /v1/cdns/{id}:
+    get:
+      parameters:
+      - name: "id"
+        in: "path"
+        required: true
+        type: "string"
+      responses:
+        200:
+          schema:
+            $ref: "#/definitions/ContentDeliveryNetworkV1"
+definitions:
+  ContentDeliveryNetworkV1:
+    type: "object"
+    required:
+      - label
+    properties:
+      id:
+        type: "string"
+        readOnly: true
+      label:
+        type: "string"
+`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(swagger))
+	}))
+	defer server.Close()
+
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
+
+	p := ProviderOpenAPI{ProviderName: "openapi"}
+	config := &ServiceConfigStub{SwaggerURL: server.URL}
+	_, err := p.CreateSchemaProviderFromServiceConfiguration(config)
+	assert.NoError(t, err)
+	_, err = p.CreateSchemaProviderFromServiceConfiguration(config)
+	assert.NoError(t, err)
+
+	assert.Equal(t, 1, strings.Count(logged.String(), "[DEBUG] OpenAPI provider engine: version="), "the line is written once per provider start")
+
+	// FR-006: the line is only ever written at debug level
+	for _, line := range strings.Split(logged.String(), "\n") {
+		if strings.Contains(line, "OpenAPI provider engine:") {
+			assert.Contains(t, line, "[DEBUG] ")
+			for _, marker := range []string{"[INFO]", "[WARN]", "[ERROR]"} {
+				assert.NotContains(t, line, marker)
+			}
+		}
+	}
+
+	// FR-007: a separate provider start writes its own line
+	logged.Reset()
+	another := ProviderOpenAPI{ProviderName: "openapi"}
+	_, err = another.CreateSchemaProviderFromServiceConfiguration(config)
+	assert.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(logged.String(), "[DEBUG] OpenAPI provider engine: version="), "a new provider start writes the line again")
 }

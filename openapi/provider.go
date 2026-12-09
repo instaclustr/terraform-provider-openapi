@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"runtime/debug"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 )
@@ -34,6 +35,8 @@ func (p *ProviderOpenAPI) CreateSchemaProviderFromServiceConfiguration(serviceCo
 		return p.provider, nil
 	}
 
+	info, ok := debug.ReadBuildInfo()
+	log.Printf("[DEBUG] %s", engineVersionLogLine(info, ok))
 	log.Printf("[DEBUG] service configuration = %+v", serviceConfiguration)
 
 	if serviceConfiguration.IsInsecureSkipVerifyEnabled() {
