@@ -412,16 +412,17 @@ Terraform command with debug logging and search for the prefix `OpenAPI provider
 $ TF_LOG=DEBUG terraform plan 2>&1 | grep "OpenAPI provider engine"
 ````
 
-The line is never written at the default log level. It takes one of these shapes:
+The line is never written at the default log level. It shows one value, the version that was pinned, exactly as it is written in
+the wrapper's `replace` statement (or the required version when nothing is replaced):
 
 | Build | Line |
 |-------|------|
+| `replace` to a pushed commit | `[DEBUG] OpenAPI provider engine: version=v3.0.1-0.20261209043541-328aa771c359` |
 | released version, no `replace` | `[DEBUG] OpenAPI provider engine: version=v3.0.0` |
-| `replace` to a pushed commit | `[DEBUG] OpenAPI provider engine: version=v3.0.1-0.20261209043541-328aa771c359 requested=v3.0.0 replaced_by=github.com/instaclustr/terraform-provider-openapi/v3` |
-| `replace` to a local folder | `[DEBUG] OpenAPI provider engine: version=(devel) requested=v3.0.0 replaced_by=/path/to/terraform-provider-openapi (local replacement)` |
-| the engine's own binary | `[DEBUG] OpenAPI provider engine: version=(devel) (main module)` |
+| `replace` to a local folder | `[DEBUG] OpenAPI provider engine: version=(devel)` |
+| the engine's own binary | `[DEBUG] OpenAPI provider engine: version=(devel)` |
 | build information not available | `[DEBUG] OpenAPI provider engine: version=unknown` |
 
-`version` is what the build actually used and `requested` is what the wrapper's `go.mod` asked for. For a pushed commit the last 12
-characters of the pseudo-version are the commit hash. `go version -m <provider binary>` shows the same information without running
-the provider.
+For a pushed commit the last 12 characters of the pseudo-version are the commit hash, and the commit must contain this line for it
+to appear. A local folder has no version, so only `(devel)` is shown.
+`go version -m <provider binary>` shows the pinned module, or the local folder, without running the provider.

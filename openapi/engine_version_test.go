@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -51,6 +52,37 @@ func TestEngineVersionLogLineUnknown(t *testing.T) {
 	}
 }
 
+// TestEngineVersionLogLineHasOneVersionOnly covers specs/002-engine-version-only (FR-001 to FR-003): the line carries the
+// pinned version exactly as written and nothing else next to it.
+func TestEngineVersionLogLineHasOneVersionOnly(t *testing.T) {
+	const pinned = "v3.0.1-0.20261209043541-328aa771c359"
+	info := &debug.BuildInfo{Deps: []*debug.Module{{
+		Path: engineModulePath, Version: "v3.0.0",
+		Replace: &debug.Module{Path: "github.com/instaclustr/terraform-provider-openapi/v3", Version: pinned},
+	}}}
+	line := engineVersionLogLine(info, true)
+	assert.Equal(t, "OpenAPI provider engine: version="+pinned, line, "the pinned version, unchanged and untrimmed")
+	for _, forbidden := range []string{"requested", "replaced_by", "v3.0.0", "github.com/instaclustr", " (", "local replacement", "main module"} {
+		assert.NotContains(t, line, forbidden)
+	}
+	assert.True(t, strings.HasSuffix(line, pinned), "nothing follows the version")
+
+	// FR-004: a local folder has no version, so only the marker is shown, never the folder
+	local := &debug.BuildInfo{Deps: []*debug.Module{{
+		Path: engineModulePath, Version: "v3.0.0",
+		Replace: &debug.Module{Path: "/Users/dev/src/terraform-provider-openapi", Version: "(devel)"},
+	}}}
+	localLine := engineVersionLogLine(local, true)
+	assert.Equal(t, "OpenAPI provider engine: version=(devel)", localLine)
+	for _, forbidden := range []string{"/Users/dev", "local replacement", "requested", "replaced_by"} {
+		assert.NotContains(t, localLine, forbidden)
+	}
+
+	// FR-003: the engine's own binary shows no suffix either
+	mainModule := &debug.BuildInfo{Main: debug.Module{Path: engineModulePath, Version: "(devel)"}}
+	assert.NotContains(t, engineVersionLogLine(mainModule, true), "main module")
+}
+
 func TestEngineVersionLogLine(t *testing.T) {
 	otherDependency := &debug.Module{Path: "github.com/some/other", Version: "v1.2.3"}
 	engine := func(version string, replace *debug.Module) *debug.Module {
@@ -74,27 +106,34 @@ func TestEngineVersionLogLine(t *testing.T) {
 			info: &debug.BuildInfo{Deps: []*debug.Module{otherDependency, engine("v3.0.0", &debug.Module{
 				Path: "github.com/instaclustr/terraform-provider-openapi/v3", Version: "v3.0.1-0.20261209043541-328aa771c359"})}},
 			ok:       true,
-			expected: "OpenAPI provider engine: version=v3.0.1-0.20261209043541-328aa771c359 requested=v3.0.0 replaced_by=github.com/instaclustr/terraform-provider-openapi/v3",
+			expected: "OpenAPI provider engine: version=v3.0.1-0.20261209043541-328aa771c359",
+		},
+		{
+			name: "replaced by a released fork version",
+			info: &debug.BuildInfo{Deps: []*debug.Module{engine("v3.0.0", &debug.Module{
+				Path: "github.com/instaclustr/terraform-provider-openapi/v3", Version: "v3.0.2"})}},
+			ok:       true,
+			expected: "OpenAPI provider engine: version=v3.0.2",
 		},
 		{
 			name: "replaced by a local folder reported as (devel)",
 			info: &debug.BuildInfo{Deps: []*debug.Module{engine("v3.0.0", &debug.Module{
 				Path: "/Users/dev/src/terraform-provider-openapi", Version: "(devel)"})}},
 			ok:       true,
-			expected: "OpenAPI provider engine: version=(devel) requested=v3.0.0 replaced_by=/Users/dev/src/terraform-provider-openapi (local replacement)",
+			expected: "OpenAPI provider engine: version=(devel)",
 		},
 		{
 			name: "replaced by a local folder reported without version",
 			info: &debug.BuildInfo{Deps: []*debug.Module{engine("v3.0.0", &debug.Module{
 				Path: "/Users/dev/src/terraform-provider-openapi", Version: ""})}},
 			ok:       true,
-			expected: "OpenAPI provider engine: version=(devel) requested=v3.0.0 replaced_by=/Users/dev/src/terraform-provider-openapi (local replacement)",
+			expected: "OpenAPI provider engine: version=(devel)",
 		},
 		{
 			name:     "the engine is the main module (the fork's own binary)",
 			info:     &debug.BuildInfo{Main: debug.Module{Path: engineModulePath, Version: "(devel)"}, Deps: []*debug.Module{otherDependency}},
 			ok:       true,
-			expected: "OpenAPI provider engine: version=(devel) (main module)",
+			expected: "OpenAPI provider engine: version=(devel)",
 		},
 	}
 	for _, tc := range testCases {
