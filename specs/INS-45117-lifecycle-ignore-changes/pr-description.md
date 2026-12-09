@@ -56,6 +56,10 @@ No new dependencies, no new API calls, Go 1.17 compatible. Base branch is `featu
 - The second commit only adds the spec/plan/tasks documents under `specs/INS-45117-lifecycle-ignore-changes/`; drop it if the
   repo does not want them.
 
+## Several data centres (FR-012, FR-013)
+
+`ignore_changes` also works with several items of an order-insensitive list, for example `data_centre[0]` and `data_centre[1]`: each listed index is paired with its own prior item and keeps its own API value, a whole item such as `data_centre[1]` keeps the API's value for every attribute that differs, and the other data centres still get their configured changes. An item that cannot be paired falls back to the whole list once, with one warning. Tests: unit tests in `openapi/common_test.go` and `openapi/resource_factory_test.go`, and gray-box e2e `TestAcc_IgnoreChangesMultiDataCentre` and `TestAcc_IgnoreChangesMultiDataCentreUnpairable`. No production code change was needed: the new tests pin the existing behavior.
+
 ## Type of change
 
 - [ ] New feature (change that adds new functionality)

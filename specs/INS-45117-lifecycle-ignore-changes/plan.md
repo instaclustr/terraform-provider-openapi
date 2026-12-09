@@ -6,7 +6,7 @@
 
 ## Summary
 
-Apply builds its PUT body from the raw HCL config, so attributes listed in `ignore_changes` are sent with the drifted config value even though the plan hid them. The fix detects ignored attributes (config differs from a known plan value), then overlays the value the API currently holds, read by the same `GET` the immutable-field check already makes, onto those attributes in the PUT body. This keeps console changes even with `-refresh=false` (FR-010). For lists flagged `x-terraform-ignore-order` the ignored items are located by content, not by position: equal items are matched first, each remaining configured item is paired with the prior item sharing its unchanged primitive attributes, and only the attributes that differ inside a pair keep the API value; an item without a unique match falls back to the whole list with a warning (clarifications 2026-12-01 and 2026-12-02). See [research.md](research.md).
+Apply builds its PUT body from the raw HCL config, so attributes listed in `ignore_changes` are sent with the drifted config value even though the plan hid them. The fix detects ignored attributes (config differs from a known plan value), then overlays the value the API currently holds, read by the same `GET` the immutable-field check already makes, onto those attributes in the PUT body. This keeps console changes even with `-refresh=false` (FR-010). For lists flagged `x-terraform-ignore-order` the ignored items are located by content, not by position: equal items are matched first, each remaining configured item is paired with the prior item sharing its unchanged primitive attributes, and only the attributes that differ inside a pair keep the API value; an item without a unique match falls back to the whole list with a warning (clarifications 2026-12-01 and 2026-12-02). Several data centres are supported (clarifications 2026-12-09): a whole item such as `data_centre[1]` takes the API's current version, the index is the configured position, and several indexes are resolved independently, each paired with its own prior item (FR-012, FR-013; research.md Decision 6). See [research.md](research.md).
 
 ## Technical Context
 
@@ -36,7 +36,7 @@ Evaluated against `.specify/memory/constitution.md` v1.0.0.
 |---|---|---|---|
 | I. Customer-facing behavior | Plan must equal apply; no break for existing configs | PASS (this is the fix) | PASS: contract invariant in `contracts/payload-selection.md`; unused `ignore_changes` leaves payload identical |
 | II. Spec is source of truth | Generic, not Kafka-specific | PASS | PASS: logic operates on schema properties, no resource names |
-| III. Test-first (non-negotiable) | Failing test before fix; unit + gray-box e2e; `make test` green | PASS | PASS: tasks must order tests (red) before implementation; e2e in `tests/e2e`, including a `-refresh=false` case |
+| III. Test-first (non-negotiable) | Failing test before fix; unit + gray-box e2e; `make test` green | PASS | PASS: tasks must order tests (red) before implementation; e2e in `tests/e2e`, including a `-refresh=false` case and a two-data-centre case (FR-012, FR-013), which today has no e2e coverage |
 | IV. Minimal, compatible, fork-local | Smallest change, no new deps, gofmt/gosec clean | PASS | PASS: two helpers in `openapi/`, existing `checkImmutableFields` signature kept, no new dependencies or API calls |
 | V. Observable | Debug logs without secrets; API errors unchanged | PASS | PASS: helper logs only property names substituted, never values; PUT error path untouched (FR-009) |
 | Fork & licensing | Apache 2.0 headers kept; docs for customer-visible change in `docs/` | PASS | PASS: add a note on `ignore_changes` support to `docs/how_to.md` |
@@ -68,7 +68,7 @@ openapi/
 ├── common_test.go             # unit tests for detection, pairing, overlay and the warning log
 └── helperutils_test.go        # applyUpdateWithRaw and raw-value test helpers
 tests/e2e/
-├── gray_box_ignore_changes_test.go   # new: asserts PUT body with ignored attributes, incl. order-insensitive lists (pairing, fallback, reorder, computed)
+├── gray_box_ignore_changes_test.go   # new: asserts PUT body with ignored attributes, incl. order-insensitive lists (pairing, fallback, reorder, computed) and, for FR-012/FR-013, a two-data-centre resource ignoring data_centre[1] while data_centre[0] changes
 └── data/gray_box_test_data/ignore-changes*/   # stub swagger and stage .tf files (ignore-changes, -nested, -ignore-order, -ignore-order-leaf)
 docs/
 └── how_to.md                  # lifecycle ignore_changes section, incl. the order-insensitive list rules and the "list the ignored item last" guidance

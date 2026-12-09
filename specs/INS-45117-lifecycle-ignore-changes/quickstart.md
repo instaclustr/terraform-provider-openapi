@@ -21,3 +21,14 @@ Build the provider (`go build -o <dir>/terraform-provider-openapi .`), point Ter
 6. Only `node_size` differing in the config (still ignored): `No changes`, no PUT.
 
 Expected with the unfixed provider for step 4: `{"label":"b","node_size":"large"}` (the console value is overwritten).
+
+## Multiple data centres (FR-012, FR-013)
+
+Prerequisite: a stub swagger with a resource whose `data_centre` list has `x-terraform-ignore-order` (see `ignore-changes-ignore-order`), with two `data_centre` blocks.
+
+1. `terraform apply` two data centres, `dc1` and `dc2`.
+2. Change `dc1.node_size`, change `dc2.node_size`, and set `lifecycle { ignore_changes = [data_centre[1]] }`. The plan shows only `dc1`; the PUT carries the new `dc1` value and the API's current `dc2`.
+3. Ignore both (`data_centre[0]`, `data_centre[1]`): no PUT, `No changes`.
+4. Ignore `data_centre[0].node_size` and `data_centre[1].node_size`, change a tag on `dc1`: each `node_size` keeps its own API value and the tag change is sent.
+5. Make `dc2` unpairable (change its `name` while ignored): the whole list keeps the API's list and one warning names `data_centre`.
+Run: `go test ./tests/e2e/ -run IgnoreChanges -count=1`.
