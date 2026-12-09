@@ -1,3 +1,5 @@
+> **Superseded by `specs/002-engine-version-only`**: the line now shows only the version. The `requested=`, `replaced_by=`, `(local replacement)` and `(main module)` parts below no longer apply; see `specs/002-engine-version-only/contracts/log-line.md` for the current shapes.
+
 # Contract: the engine version log line
 
 Written once per provider start at `[DEBUG]` level (visible with `TF_LOG=DEBUG`; with `TF_LOG_PROVIDER=DEBUG` for provider logs only).

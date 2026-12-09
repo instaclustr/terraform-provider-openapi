@@ -6,11 +6,12 @@ The version comes from the build information Go records in the binary, so it ref
 
 | Build | Line |
 |---|---|
+| `replace` to a pushed commit | `OpenAPI provider engine: version=<pinned version, as written in the replace statement>` |
 | released, no `replace` | `OpenAPI provider engine: version=v3.0.0` |
-| `replace` to a pushed commit | `OpenAPI provider engine: version=<pseudo-version> requested=v3.0.0 replaced_by=<module>` |
-| `replace` to a local folder | `OpenAPI provider engine: version=(devel) requested=v3.0.0 replaced_by=<folder> (local replacement)` |
-| the engine's own binary | `OpenAPI provider engine: version=(devel) (main module)` |
+| `replace` to a local folder or the engine's own binary | `OpenAPI provider engine: version=(devel)` |
 | build information missing | `OpenAPI provider engine: version=unknown` |
+
+Only the version is shown (no requested version, replacement module or folder path), see `specs/002-engine-version-only`.
 
 ## Customer impact
 
@@ -27,7 +28,7 @@ None without debug logging: the line is only written at debug level, once per pr
 
 - `go vet ./openapi/ ./tests/e2e/` clean; `gofmt -l` clean on the touched files.
 - `go test` passes for all packages except `tests/integration`; `tests/e2e` passes with `-skip GraphiteTelemetry` (that test needs to download the Terraform CLI and aborts the package without it; it fails the same way without this change).
-- Throwaway wrapper with a local `replace`: three provider creations printed exactly one line, `version=(devel) requested=v3.0.0 replaced_by=<folder> (local replacement)`, matching `go version -m`.
+- Throwaway wrapper with a local `replace`: three provider creations printed exactly one line, `version=(devel)`, and `go version -m` shows the folder.
 - Not yet verified: a `replace` to a pushed commit against the real wrapper (needs this branch pushed); see `specs/001-log-engine-version/quickstart.md` step 3.
 - `make test` was not used: `make fmt` reformats unrelated files and `make lint` runs `go get -u`. `golint` and `gosec` are not installed on the machine used.
 
