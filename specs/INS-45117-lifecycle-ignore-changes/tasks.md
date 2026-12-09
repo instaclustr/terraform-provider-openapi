@@ -182,3 +182,38 @@ Added by `/speckit-tasks` after the 2026-12-09 clarifications (whole-item ignore
 - T052 first (it informs T058 only; T053 to T056 do not depend on it). T053 to T056 are parallel (different files or separate functions). T057 follows all of them. T058 follows T057. T059 follows T058. T060 to T062 can run any time after T052. T063 and T064 run last.
 - Parallel example: T053, T054 (`common_test.go`, separate functions, write together), T055 (`resource_factory_test.go`) and T056 (`tests/e2e/`).
 - MVP for this phase: T053, T055, T056 (a), T057, then T058 if needed. T056's other variants, T060 to T062 and T064 can follow.
+
+## Phase 12: Omitted attribute with a default value (FR-014)
+
+Added by `/speckit-tasks` after the 2026-12-09 clarification (Option B): an attribute that has a default value and is missing from the configuration is never treated as ignored. Today `findIgnoredInProperty` (`openapi/common.go`) flags any non-computed property with `config == null` and a known plan as ignored; a property with a `Default` is not computed (`IsOptionalComputed` requires `Default == nil`), so when it is removed from the HCL (plan = its default) and the API holds another value, `overlayRemoteValues` replaces the planned default with the API value and the user's removal is lost. Tests first (constitution III). The code is on `feature/INS-45117-ignore_changes_lifecycle`; this file is on `feature/instaclustr-speckit-releases`.
+
+**Goal**: removing an attribute that has a default from the configuration sends the default, whatever the API currently holds; omitted attributes without a default stay supported (FR-011).
+**Independent Test**: `go test ./openapi/ -run 'IgnoredAttribute|FindIgnoredAttributePaths' -count=1` and `go test ./tests/e2e/ -run IgnoreChangesRemovedWithDefault -count=1` pass.
+
+### Tests first (must FAIL before the fix)
+
+- [ ] T065 [P] [US1] Unit tests in `openapi/common_test.go` (extend `TestFindIgnoredAttributePaths`, use `newStringSchemaDefinitionPropertyWithDefaults("tier", "", false, false, "standard")` for the defaulted property and the existing `ignoreStringProperty`, whose default is nil, for the control): (a) defaulted property, config null, plan `"standard"` expects no ignored paths; (b) defaulted property, config null, plan `"gold"` (a value other than the default, as Terraform shows when `ignore_changes` keeps the prior value) expects no ignored paths, per Option B "never"; (c) property without a default, config null, plan `"gold"` expects `{Path: [string_property], PlanValue: "gold"}` (FR-011 unchanged); (d) defaulted property with a configured value that differs from the plan expects it ignored as before (ordinary `ignore_changes`, unchanged); (e) optional-computed-with-default property (`Computed: true`, `Default` set, `IsOptionalComputedWithDefault`) with config null expects no ignored paths; (f) a defaulted primitive inside a nested object, config null, expects no ignored paths (FR-014)
+- [ ] T066 [P] [US1] `update()` unit tests in `openapi/resource_factory_test.go` (near `TestUpdateIgnoredAttributes`, using `applyUpdateWithRaw` and the stub client): resource with the defaulted `tier` property (`"standard"`) plus `label`; config `tier` null and `label` changed, plan `tier` `"standard"`, the stub's GET returns `tier` `"gold"`: the PUT carries `tier` `"standard"` and the new label, never `"gold"` (the reported bug); control: the same with a property without a default, config null, plan = prior value: the PUT carries the API value (FR-011, FR-003); exactly one GET and one PUT in both
+- [ ] T067 [P] [US1] Gray-box e2e `TestAcc_IgnoreChangesRemovedWithDefault` in `tests/e2e/gray_box_ignore_changes_test.go` with new data under `tests/e2e/data/gray_box_test_data/ignore-changes-default/` (copy `ignore-changes/openapi.yaml` and add an optional property `tier` of type string with `default: "standard"`; `test_stage_1.tf` sets `label = "a"` and `tier = "premium"`; `test_stage_2.tf` sets `label = "b"` and omits `tier`, without any `lifecycle` block): step 2 runs `PreConfig` `api.changeOutsideTerraform("tier", "gold")` and asserts the recorded PUT is `{"label":"b","tier":"standard"}` and that the plan after apply is empty (no `ExpectNonEmptyPlan`)
+- [ ] T068 [US1] Run T065, T066 and T067 and confirm each fails for the expected reason (the API value `"gold"` is sent, or the defaulted property is reported as ignored); do not change production code before this step
+
+### Implementation
+
+- [ ] T069 [US1] In `openapi/common.go` `findIgnoredInProperty` (primitive case) change the null-config guard so a property with a default is never reported: `if configValue.IsNull() { if property.isComputed() || property.Default != nil { return nil } }`, with a comment citing FR-014 and the 2026-12-09 clarification (a defaulted attribute that is missing from the configuration is a revert to the default, not `ignore_changes`; `ignore_changes` on such an omitted attribute is not supported); keep the behavior for properties without a default (FR-011) and for configured values (`RawEquals` branch) exactly as it is
+- [ ] T070 [US1] Run T065 to T067 and `go test ./openapi/ -count=1`; all pass, including the earlier FR-011 tests (`TestFindIgnoredAttributePaths` null-config cases, `TestUpdateIgnoredAttributes` case (e), `TestAcc_IgnoreChangesRemoved`)
+
+### Verify the remaining case and document
+
+- [ ] T071 [P] [US1] Observe, do not assume, the combined case with real Terraform core: add a second stage to `TestAcc_IgnoreChangesRemovedWithDefault` (`test_stage_3.tf`: `tier` omitted and `lifecycle { ignore_changes = [tier] }`, label changed again, `tier` changed to another value out of band first) and record in `research.md` (Decision 1) what the PUT carries and what the plan shows; if the payload carries the value the plan shows (the prior value kept by Terraform) keep FR-014 as written, otherwise reword FR-014 in `spec.md` to the observed behavior and note it in the 2026-12-09 clarification
+- [ ] T072 [P] Add to `docs/how_to.md` (lifecycle `ignore_changes` section): an attribute that has a default value and is removed from the configuration goes back to its default on the next apply, and `ignore_changes` on an omitted attribute is only supported for attributes without a default value (FR-011, FR-014)
+- [ ] T073 [P] Update `pr-description.md` with the fix and the tests added in T065 to T067 and T071
+
+### Polish
+
+- [ ] T074 Quality gates on touched files only: `gofmt -l openapi/common.go openapi/common_test.go openapi/resource_factory_test.go tests/e2e/gray_box_ignore_changes_test.go` (prints nothing), `go vet ./openapi/ ./tests/e2e/`, `go test $(go list ./... | grep -v 'integration\|tests/e2e') -count=1`, `go test ./tests/e2e/ -count=1 -skip GraphiteTelemetry`; golint and gosec if installed (they were not)
+
+### Dependencies for Phase 12
+
+- T065, T066 and T067 are parallel (three different files); T068 follows all of them and comes before any production change. T069 follows T068; T070 follows T069. T071 needs T070 (it extends the e2e test from T067). T072 and T073 can run any time after T068; T074 runs last.
+- Parallel example: T065 (`common_test.go`), T066 (`resource_factory_test.go`), T067 (`tests/e2e/`).
+- MVP for this phase: T065, T066, T068, T069, T070. T067, T071 to T074 follow.

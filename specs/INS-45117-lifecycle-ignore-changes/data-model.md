@@ -14,7 +14,7 @@ No persisted data changes. Concepts used by the design:
 
 - Read-only properties never enter the payload (unchanged).
 - Unknown plan values never mark a path as ignored.
-- Null config value: ignored only when the attribute is not computed and the plan value is known and non-null (for a non-computed attribute this combination can only come from `ignore_changes`); for computed attributes behaviour is unchanged (null config with a prior-state plan value is normal there).
+- Null config value: ignored only when the attribute is not computed, has no default value (an attribute with a default and a null config is a revert to the default, FR-014) and the plan value is known and non-null (for a non-computed attribute this combination can only come from `ignore_changes`); for computed attributes behaviour is unchanged (null config with a prior-state plan value is normal there).
 - Detection compares `cty.Value`s (`IsNull`, `IsKnown`, `RawEquals`) so null and unknown are never confused with zero values.
 - Overlay writes use API property names, translated from Terraform names through the resource schema.
 - A remote value that is missing at an ignored path (for example write-only or sensitive properties) falls back to the plan value.
