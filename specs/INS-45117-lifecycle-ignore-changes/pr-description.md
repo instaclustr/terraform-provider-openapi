@@ -68,6 +68,10 @@ An attribute that has a default value in the OpenAPI document and is removed fro
 
 An attribute marked `x-terraform-computed` (for example `tieredStorage` and `tagManagementEnabled`) that is missing from the configuration is sent with the value the API currently holds, read just before the update, instead of `false`, `0` or an empty value, which CMAPI rejected. This applies to every update, with or without `ignore_changes` (the DoorDash case), at the top level and inside nested objects; computed attributes inside list items keep their previous behavior (commit 7471de73). Tests: `TestFindOmittedComputedAttributes`, `TestUpdateOmittedComputedAttributes` and the gray-box `TestAcc_IgnoreChangesOmittedComputed`.
 
+## Ignored attributes that the API does not hold (FR-016)
+
+An attribute listed in `ignore_changes` that the API does not hold (it was never set, for example added to the configuration together with `ignore_changes`; also a nested object) was sent with the value written in the configuration, because Terraform keeps the prior null in the plan and the provider treated a null plan as "not ignored". It is now detected as ignored and left out of the update request (no configured value, no null, no empty value); a value the API holds, an empty string included, is sent; sensitive and write-only properties keep sending the stored value; when the object that should contain the attribute is not in the API at all the previous behavior stays. Tests: `TestFindIgnoredAttributePathsRemoteUnset`, `TestUpdateIgnoredAttributesNotHeldByTheAPI`, the overlay tests and the gray-box `TestAcc_IgnoreChangesRemoteUnset`. Not covered: a value cleared in the console after the provider stored it (the refresh keeps the stored value).
+
 ## Type of change
 
 - [ ] New feature (change that adds new functionality)

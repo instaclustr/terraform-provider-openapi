@@ -54,3 +54,13 @@ Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-computed/` (`t
 Computed attributes inside the items of a list keep their previous behavior (commit 7471de73).
 Run: `go test ./tests/e2e/ -run IgnoreChangesOmittedComputed -count=1`.
 
+## Ignored attributes that the API does not hold (FR-016)
+
+Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-remote-unset/` (`openapi.yaml` has an optional string `description`, `openapi-object.yaml` an optional object `settings`).
+
+1. `terraform apply` `test_stage_1.tf` (`label = "a"`, no `description`, no `settings`): the API holds neither.
+2. Apply `test_stage_2.tf` (`label = "b"`, `description = "foo"` added together with `lifecycle { ignore_changes = [description] }`). Expected PUT: `{"label":"b"}`: `description` is not in the request, and the next plan is empty.
+3. Same with the stub's `description` set to an empty string first: the PUT carries `"description":""`; set to `console`: it carries `"description":"console"`.
+4. With `openapi-object.yaml` apply `test_stage_3.tf` (`settings { … }` added with `ignore_changes = [settings]`): the PUT is `{"label":"c"}`, `settings` is not sent.
+Run: `go test ./tests/e2e/ -run IgnoreChangesRemoteUnset -count=1`.
+
