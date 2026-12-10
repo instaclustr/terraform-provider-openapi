@@ -1142,6 +1142,19 @@ A value set in the configuration is sent as written. The rule covers attributes 
 objects; computed attributes inside the items of a list keep their previous behavior, as the items of a list can be added, removed
 or moved and cannot be paired with the API's items reliably.
 
+Attributes that the API does not hold: when an attribute listed in `ignore_changes` has no value in the API (for example it was
+never set, and it is now added to the configuration with `ignore_changes` on it), the update leaves it out of the request. The
+value written in the configuration is not sent, and neither is `null`, an empty value or `false`. The same applies to a nested
+object that the API does not hold. A value the API does hold, an empty string, `false` or `0` included, is sent as it is. Before,
+the configured value was sent in these cases, which is what `ignore_changes` is meant to prevent:
+
+| Update request body | Before | Now |
+|---|---|---|
+| `description = "foo"` in the configuration, listed in `ignore_changes`, the API has no `description` | `{"label":"b","description":"foo"}` | `{"label":"b"}` |
+
+Properties that the API never returns (sensitive or write-only) keep sending the value stored in the state. If CMAPI rejects a
+request that leaves a field out, report it: sending `null` is the alternative.
+
 ##### <a name="propertyUseCasesSupport">Property use cases</a>
 
 Properties can be defined with different behaviours and constraints. As far as properties for definitions go, the following 

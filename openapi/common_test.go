@@ -1461,10 +1461,10 @@ func TestFindIgnoredAttributePaths(t *testing.T) {
 			expected: nil,
 		},
 		{
-			name:     "null plan value is not ignored",
+			name:     "null plan value with a configured value is ignored: Terraform kept a prior null (FR-016)",
 			config:   testObjectValue(ty, map[string]cty.Value{"string_property": str("new"), "int_property": cty.NumberIntVal(1)}),
 			plan:     testObjectValue(ty, map[string]cty.Value{"int_property": cty.NumberIntVal(1)}),
-			expected: nil,
+			expected: []ignoredAttribute{{Path: []string{"string_property"}, PlanValue: nil}},
 		},
 		{
 			name:     "null raw config and raw plan (read operations, tests) yield nothing",
@@ -1496,15 +1496,29 @@ func TestOverlayRemoteValues(t *testing.T) {
 		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"node_size"}, PlanValue: "prior"}})
 		assert.Equal(t, map[string]interface{}{"nodeSize": "xlarge"}, payload)
 	})
-	t.Run("missing remote value falls back to the plan value", func(t *testing.T) {
+	t.Run("missing remote value: the attribute is left out of the payload (FR-016)", func(t *testing.T) {
 		payload := map[string]interface{}{"string_property": "fromConfig"}
 		overlayRemoteValues(payload, map[string]interface{}{}, resourceSchema, []ignoredAttribute{{Path: []string{"string_property"}, PlanValue: "prior"}})
-		assert.Equal(t, map[string]interface{}{"string_property": "prior"}, payload)
+		assert.Equal(t, map[string]interface{}{}, payload)
 	})
-	t.Run("null remote value falls back to the plan value", func(t *testing.T) {
+	t.Run("null remote value: the attribute is left out of the payload (FR-016)", func(t *testing.T) {
 		payload := map[string]interface{}{"string_property": "fromConfig"}
-		overlayRemoteValues(payload, map[string]interface{}{"string_property": nil}, resourceSchema, []ignoredAttribute{{Path: []string{"string_property"}, PlanValue: "prior"}})
-		assert.Equal(t, map[string]interface{}{"string_property": "prior"}, payload)
+		overlayRemoteValues(payload, map[string]interface{}{"string_property": nil}, resourceSchema, []ignoredAttribute{{Path: []string{"string_property"}, PlanValue: nil}})
+		assert.Equal(t, map[string]interface{}{}, payload)
+	})
+	t.Run("remote value that is an empty string, false or 0 is a value and is sent (FR-016)", func(t *testing.T) {
+		payload := map[string]interface{}{"string_property": "fromConfig", "int_property": 5}
+		overlayRemoteValues(payload, map[string]interface{}{"string_property": "", "int_property": float64(0)}, resourceSchema, []ignoredAttribute{{Path: []string{"string_property"}}, {Path: []string{"int_property"}}})
+		assert.Equal(t, map[string]interface{}{"string_property": "", "int_property": float64(0)}, payload)
+	})
+	t.Run("sensitive or write only property that the API never returns keeps the plan value (FR-016)", func(t *testing.T) {
+		sensitive := newStringSchemaDefinitionProperty("secret_property", "", false, false, false, false, true, false, false, false, nil)
+		writeOnly := newStringSchemaDefinitionPropertyWithDefaults("write_only_property", "", false, false, nil)
+		writeOnly.WriteOnly = true
+		schemaWithSecrets := newTestSchema(ignoreStringProperty, sensitive, writeOnly).getSchemaDefinition()
+		payload := map[string]interface{}{"secret_property": "fromConfig", "write_only_property": "fromConfig"}
+		overlayRemoteValues(payload, map[string]interface{}{}, schemaWithSecrets, []ignoredAttribute{{Path: []string{"secret_property"}, PlanValue: "priorSecret"}, {Path: []string{"write_only_property"}, PlanValue: "priorWriteOnly"}})
+		assert.Equal(t, map[string]interface{}{"secret_property": "priorSecret", "write_only_property": "priorWriteOnly"}, payload)
 	})
 	t.Run("an attribute missing from the payload is added with the remote value", func(t *testing.T) {
 		payload := map[string]interface{}{}
@@ -1718,10 +1732,20 @@ func TestOverlayRemoteValuesNestedAndLists(t *testing.T) {
 		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"settings", "0", "field"}, PlanValue: "prior"}})
 		assert.Equal(t, map[string]interface{}{"settings": map[string]interface{}{"field": "fromAPI", "other": "fromConfig"}}, payload)
 	})
-	t.Run("nested object: missing remote object falls back to the plan value", func(t *testing.T) {
+	t.Run("nested object: missing remote object, nothing is known about it so the plan value is used", func(t *testing.T) {
 		payload := map[string]interface{}{"settings": map[string]interface{}{"field": "fromConfig"}}
 		overlayRemoteValues(payload, map[string]interface{}{}, resourceSchema, []ignoredAttribute{{Path: []string{"settings", "0", "field"}, PlanValue: "prior"}})
 		assert.Equal(t, map[string]interface{}{"settings": map[string]interface{}{"field": "prior"}}, payload)
+	})
+	t.Run("nested object: the remote object exists and lacks the attribute, it is left out of the nested payload (FR-016)", func(t *testing.T) {
+		payload := map[string]interface{}{"settings": map[string]interface{}{"field": "fromConfig", "other": "o"}}
+		overlayRemoteValues(payload, map[string]interface{}{"settings": map[string]interface{}{"other": "o"}}, resourceSchema, []ignoredAttribute{{Path: []string{"settings", "0", "field"}}})
+		assert.Equal(t, map[string]interface{}{"settings": map[string]interface{}{"other": "o"}}, payload)
+	})
+	t.Run("whole nested object ignored and the API holds none: the object is left out of the payload (FR-016)", func(t *testing.T) {
+		payload := map[string]interface{}{"settings": map[string]interface{}{"field": "fromConfig"}, "string_property": "a"}
+		overlayRemoteValues(payload, map[string]interface{}{"settings": nil}, resourceSchema, []ignoredAttribute{{Path: []string{"settings"}}})
+		assert.Equal(t, map[string]interface{}{"string_property": "a"}, payload)
 	})
 	t.Run("list of objects: the attribute of the item at the index is replaced", func(t *testing.T) {
 		payload := map[string]interface{}{"items": []interface{}{
@@ -1736,7 +1760,7 @@ func TestOverlayRemoteValuesNestedAndLists(t *testing.T) {
 		assert.Equal(t, "fromAPI", payload["items"].([]interface{})[1].(map[string]interface{})["field"])
 		assert.Equal(t, "a", payload["items"].([]interface{})[0].(map[string]interface{})["field"])
 	})
-	t.Run("list of objects: remote list shorter than the index falls back to the plan value", func(t *testing.T) {
+	t.Run("list of objects: remote list shorter than the index, nothing is known about the item so the plan value is used", func(t *testing.T) {
 		payload := map[string]interface{}{"items": []interface{}{map[string]interface{}{"field": "fromConfig"}}}
 		remote := map[string]interface{}{"items": []interface{}{}}
 		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"items", "0", "field"}, PlanValue: "prior"}})
@@ -1748,10 +1772,10 @@ func TestOverlayRemoteValuesNestedAndLists(t *testing.T) {
 		overlayRemoteValues(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"items"}}})
 		assert.Equal(t, remote["items"], payload["items"])
 	})
-	t.Run("whole list of primitives: remote missing falls back to the plan list", func(t *testing.T) {
+	t.Run("whole list of primitives: remote missing, the list is left out of the payload (FR-016)", func(t *testing.T) {
 		payload := map[string]interface{}{"tags": []interface{}{"a", "b"}}
 		overlayRemoteValues(payload, map[string]interface{}{}, resourceSchema, []ignoredAttribute{{Path: []string{"tags"}, PlanValue: []interface{}{"a"}}})
-		assert.Equal(t, []interface{}{"a"}, payload["tags"])
+		assert.NotContains(t, payload, "tags")
 	})
 }
 
@@ -2255,6 +2279,83 @@ func TestFindOmittedComputedAttributes(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.ElementsMatch(t, tc.expected, findOmittedComputedAttributes(testObjectValue(ty, tc.config), testObjectValue(ty, tc.plan), resourceSchema))
+		})
+	}
+}
+
+// TestFindIgnoredAttributePathsRemoteUnset covers INS-45117 FR-016: Terraform keeps the prior (null) value in the plan for an
+// ignored attribute that the API does not hold, so a null plan with a configured value, and a plan without the nested object
+// while the configuration has one, are ignore_changes.
+func TestFindIgnoredAttributePathsRemoteUnset(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, ignoreOptionalProperty, omittedTieredStorageProperty, ignoreObjectProperty, ignoreListOfObjectsProperty, ignoreListOfStringsProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	str := cty.StringVal
+	objType := ty.AttributeType("settings").ElementType()
+	itemType := ty.AttributeType("items").ElementType()
+	settings := cty.ListVal([]cty.Value{testObjectValue(objType, map[string]cty.Value{"field": str("f"), "other": str("o")})})
+	noSettings := cty.ListValEmpty(objType)
+	items := cty.ListVal([]cty.Value{testObjectValue(itemType, map[string]cty.Value{"field": str("a")})})
+	noItems := cty.ListValEmpty(itemType)
+
+	testCases := []struct {
+		name     string
+		config   map[string]cty.Value
+		plan     map[string]cty.Value
+		expected []ignoredAttribute
+	}{
+		{
+			name:     "primitive with a configured value and a null plan is ignored, with no plan value",
+			config:   map[string]cty.Value{"string_property": str("a"), "optional_property": str("foo")},
+			plan:     map[string]cty.Value{"string_property": str("a")},
+			expected: []ignoredAttribute{{Path: []string{"optional_property"}, PlanValue: nil}},
+		},
+		{
+			name:     "primitive with a configured value and an unknown plan is not ignored",
+			config:   map[string]cty.Value{"string_property": str("a"), "optional_property": str("foo")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "optional_property": cty.UnknownVal(cty.String)},
+			expected: nil,
+		},
+		{
+			name:     "primitive null in the configuration and null in the plan: nothing to report",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a")},
+			expected: nil,
+		},
+		{
+			name:     "computed attribute null in the configuration and null in the plan: nothing to report (FR-015 unchanged)",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a")},
+			expected: nil,
+		},
+		{
+			name:     "nested object in the configuration and no object in the plan: the whole object is ignored",
+			config:   map[string]cty.Value{"string_property": str("a"), "settings": settings},
+			plan:     map[string]cty.Value{"string_property": str("a"), "settings": noSettings},
+			expected: []ignoredAttribute{{Path: []string{"settings"}}},
+		},
+		{
+			name:     "nested object absent from the configuration and from the plan: nothing to report",
+			config:   map[string]cty.Value{"string_property": str("a"), "settings": noSettings},
+			plan:     map[string]cty.Value{"string_property": str("a"), "settings": noSettings},
+			expected: nil,
+		},
+		{
+			name:     "list of objects in the configuration and an empty plan list keeps its result: the whole list is ignored",
+			config:   map[string]cty.Value{"string_property": str("a"), "items": items},
+			plan:     map[string]cty.Value{"string_property": str("a"), "items": noItems},
+			expected: []ignoredAttribute{{Path: []string{"items"}}},
+		},
+		{
+			name:     "list of primitives in the configuration and an empty plan list keeps its result: the whole list is ignored",
+			config:   map[string]cty.Value{"string_property": str("a"), "tags": cty.ListVal([]cty.Value{str("x")})},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tags": cty.ListValEmpty(cty.String)},
+			expected: []ignoredAttribute{{Path: []string{"tags"}, PlanValue: []interface{}{}}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, findIgnoredAttributePaths(testObjectValue(ty, tc.config), testObjectValue(ty, tc.plan), resourceSchema))
 		})
 	}
 }

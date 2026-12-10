@@ -3151,3 +3151,55 @@ func TestUpdateOmittedComputedAttributes(t *testing.T) {
 		assert.Equal(t, true, payload["tagManagementEnabled"])
 	})
 }
+
+// TestUpdateIgnoredAttributesNotHeldByTheAPI covers INS-45117 FR-016 through update(): an ignored attribute that the API does
+// not currently hold is left out of the request, the configured value is never sent.
+func TestUpdateIgnoredAttributesNotHeldByTheAPI(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreOptionalProperty)
+	prior := map[string]string{"id": "id", "string_property": "a"}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+	newClient := func(remote map[string]interface{}) *clientOpenAPIStub {
+		remote["id"] = "id"
+		return &clientOpenAPIStub{responsePayload: remote}
+	}
+
+	t.Run("the API holds no value (null): the configured value is not sent, the changed attribute is (FR-016)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "optional_property": nil})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b"} // Terraform kept the prior null for the ignored attribute
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.NotContains(t, payload, "optional_property", "neither the configured value nor an empty value is sent")
+		assert.Equal(t, "b", payload["string_property"])
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("the API object has no such key: the configured value is not sent", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a"})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.NotContains(t, putPayload(t, client), "optional_property")
+	})
+	t.Run("the API holds an empty string: it is a value and is sent, not the configured value", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "optional_property": ""})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b", "optional_property": ""}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "", putPayload(t, client)["optional_property"])
+	})
+	t.Run("stale state and the API now holds a value: the API value is sent (FR-010)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "optional_property": "console"})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "console", putPayload(t, client)["optional_property"])
+	})
+}

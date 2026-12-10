@@ -252,7 +252,7 @@ func (r resourceFactory) update(data *schema.ResourceData, i interface{}) error 
 	omittedComputed := findOmittedComputedAttributes(data.GetRawConfig(), data.GetRawPlan(), resourceSchema)
 	if len(omittedComputed) > 0 {
 		log.Printf("[DEBUG] [resource='%s'] sending the current API value for the computed attribute(s) missing from the configuration: %v", resourceName, ignoredAttributeNames(omittedComputed))
-		overlayRemoteValues(requestPayload, remoteData, resourceSchema, omittedComputed)
+		overlayRemoteValuesKeepingPlan(requestPayload, remoteData, resourceSchema, omittedComputed)
 	}
 
 	if err := r.checkImmutableFieldsWithRemote(data, remoteData, ignored); err != nil {

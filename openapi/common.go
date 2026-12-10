@@ -414,8 +414,23 @@ func findIgnoredInObject(path []string, config, plan cty.Value, resourceSchema *
 }
 
 func findIgnoredInProperty(path []string, property *SpecSchemaDefinitionProperty, configValue, planValue cty.Value) []ignoredAttribute {
-	if !planValue.IsKnown() || planValue.IsNull() || !configValue.IsKnown() {
+	if !planValue.IsKnown() || !configValue.IsKnown() {
 		return nil
+	}
+	if planValue.IsNull() {
+		// Terraform core keeps the prior state value in the plan for an ignored attribute, and that value is null when the API
+		// does not hold the attribute (for instance it was cleared in the console), so a null plan with a value in the
+		// configuration is ignore_changes (FR-016). Only primitives and nested objects are looked at: the other kinds keep
+		// returning nothing for a null plan.
+		if isPrimitivePropertyType(property) {
+			if configValue.IsNull() {
+				return nil
+			}
+			return []ignoredAttribute{{Path: path}}
+		}
+		if !property.shouldUseLegacyTerraformSDKBlockApproachForComplexObjects() {
+			return nil
+		}
 	}
 	switch {
 	case isPrimitivePropertyType(property):
@@ -442,6 +457,9 @@ func findIgnoredInProperty(path []string, property *SpecSchemaDefinitionProperty
 func findIgnoredInObjectBlock(path []string, property *SpecSchemaDefinitionProperty, configValue, planValue cty.Value) []ignoredAttribute {
 	configItems, planItems := listItems(configValue), listItems(planValue)
 	if len(planItems) == 0 {
+		if len(configItems) > 0 {
+			return []ignoredAttribute{{Path: path}} // the plan kept an object that the API does not hold, the whole object is ignored (FR-016)
+		}
 		return nil
 	}
 	if len(configItems) == 0 {
@@ -668,14 +686,25 @@ func isKnownObject(value cty.Value) bool {
 // overlayRemoteValues replaces, in the payload that is about to be sent to the API, the value of every ignored attribute
 // with the value the API currently holds (remote, in API property names). The Terraform attribute names in each path are
 // translated to API property names through the resource schema. When the remote object has no value for an attribute
-// the ignoredAttribute.PlanValue is used instead. With no ignored attributes the payload is left untouched.
+// the attribute is left out of the payload (FR-016), except for the properties the API never returns (sensitive or write only),
+// which keep the ignoredAttribute.PlanValue, and when the object that should contain the attribute is not in the remote
+// object at all (nothing is known about it), where the PlanValue is used when there is one and the payload is left as it is
+// otherwise. With no ignored attributes the payload is left untouched.
 func overlayRemoteValues(payload map[string]interface{}, remote map[string]interface{}, resourceSchema *SpecSchemaDefinition, ignored []ignoredAttribute) {
 	for _, attribute := range ignored {
-		overlayRemoteValue(payload, remote, resourceSchema, attribute.Path, attribute.PlanValue)
+		overlayRemoteValue(payload, remote, resourceSchema, attribute.Path, attribute.PlanValue, false)
 	}
 }
 
-func overlayRemoteValue(payload map[string]interface{}, remote map[string]interface{}, resourceSchema *SpecSchemaDefinition, path []string, planValue interface{}) {
+// overlayRemoteValuesKeepingPlan is overlayRemoteValues for the attributes computed by the API that are missing from the
+// configuration (FR-015): when the API holds no value for them the plan value is sent, never an empty or zero value.
+func overlayRemoteValuesKeepingPlan(payload map[string]interface{}, remote map[string]interface{}, resourceSchema *SpecSchemaDefinition, attributes []ignoredAttribute) {
+	for _, attribute := range attributes {
+		overlayRemoteValue(payload, remote, resourceSchema, attribute.Path, attribute.PlanValue, true)
+	}
+}
+
+func overlayRemoteValue(payload map[string]interface{}, remote map[string]interface{}, resourceSchema *SpecSchemaDefinition, path []string, planValue interface{}, keepPlanWhenUnset bool) {
 	if len(path) == 0 || resourceSchema == nil || payload == nil {
 		return
 	}
@@ -686,10 +715,17 @@ func overlayRemoteValue(payload map[string]interface{}, remote map[string]interf
 	}
 	rest := path[1:]
 	if len(rest) == 0 {
-		if remoteValue, ok := remote[property.Name]; ok && remoteValue != nil {
+		remoteValue, held := remote[property.Name]
+		switch {
+		case held && remoteValue != nil:
 			payload[property.Name] = remoteValue
-		} else if planValue != nil {
+		case planValue != nil && (keepPlanWhenUnset || remote == nil || property.Sensitive || property.WriteOnly):
+			// what is known about the attribute is the plan value (the prior state): the API never returns the property, or
+			// nothing is known about the object that should contain it, or the plan value must not be replaced by a zero value
 			payload[property.Name] = planValue
+		case remote != nil:
+			// the API does not hold the attribute: leave it out of the request instead of sending the configured value (FR-016)
+			delete(payload, property.Name)
 		}
 		return
 	}
@@ -706,7 +742,7 @@ func overlayRemoteValue(payload map[string]interface{}, remote map[string]interf
 			return
 		}
 		nestedRemote, _ := remote[property.Name].(map[string]interface{})
-		overlayRemoteValue(nestedPayload, nestedRemote, property.SpecSchemaDefinition, rest, planValue)
+		overlayRemoteValue(nestedPayload, nestedRemote, property.SpecSchemaDefinition, rest, planValue, keepPlanWhenUnset)
 		return
 	}
 	index, err := strconv.Atoi(rest[0])
@@ -731,7 +767,7 @@ func overlayRemoteValue(payload map[string]interface{}, remote map[string]interf
 			nestedRemote, _ = remoteList[remoteIndex].(map[string]interface{})
 		}
 	}
-	overlayRemoteValue(nestedPayload, nestedRemote, property.SpecSchemaDefinition, rest[1:], planValue)
+	overlayRemoteValue(nestedPayload, nestedRemote, property.SpecSchemaDefinition, rest[1:], planValue, keepPlanWhenUnset)
 }
 
 // Gets the HCL code equivalent map object of the resource without caring about the state file.

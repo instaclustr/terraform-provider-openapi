@@ -770,3 +770,70 @@ func TestAcc_IgnoreChangesOmittedComputed(t *testing.T) {
 		},
 	})
 }
+
+// TestAcc_IgnoreChangesRemoteUnset covers INS-45117 FR-016: an attribute added to the configuration and listed in ignore_changes
+// while the API holds no value for it (Terraform keeps the prior null in the plan) is left out of the update request, the value
+// in the configuration is not sent; a value the API does hold, including an empty string, is sent.
+func TestAcc_IgnoreChangesRemoteUnset(t *testing.T) {
+	dir := "data/gray_box_test_data/ignore-changes-remote-unset/"
+	testCases := []struct {
+		name     string
+		swagger  string
+		stage    string
+		before   func(api *ignoreChangesAPI)
+		expected map[string]interface{}
+	}{
+		{
+			name:     "attribute the API does not hold",
+			swagger:  "openapi.yaml",
+			stage:    "test_stage_2.tf",
+			before:   func(api *ignoreChangesAPI) {},
+			expected: map[string]interface{}{"label": "b"},
+		},
+		{
+			name:     "attribute that is an empty string in the API: a value, sent as it is",
+			swagger:  "openapi.yaml",
+			stage:    "test_stage_2.tf",
+			before:   func(api *ignoreChangesAPI) { api.changeOutsideTerraform("description", "") },
+			expected: map[string]interface{}{"label": "b", "description": ""},
+		},
+		{
+			name:     "attribute that the API holds with a value: the API value is sent",
+			swagger:  "openapi.yaml",
+			stage:    "test_stage_2.tf",
+			before:   func(api *ignoreChangesAPI) { api.changeOutsideTerraform("description", "console") },
+			expected: map[string]interface{}{"label": "b", "description": "console"},
+		},
+		{
+			name:     "nested object the API does not hold",
+			swagger:  "openapi-object.yaml",
+			stage:    "test_stage_3.tf",
+			before:   func(api *ignoreChangesAPI) {},
+			expected: map[string]interface{}{"label": "c"},
+		},
+	}
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			api, provider, swaggerURL := newIgnoreChangesTestProviderWithSwagger(t, dir+tc.swagger)
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:                true,
+				ProviderFactories:         testAccProviders(provider),
+				PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+				PreventPostDestroyRefresh: true,
+				Steps: []resource.TestStep{
+					{Config: getFileContents(t, dir+"test_stage_1.tf")},
+					{
+						PreConfig: func() { tc.before(api) },
+						Config:    getFileContents(t, dir+tc.stage),
+						Check: func(s *terraform.State) error {
+							assert.Len(t, api.puts, 1)
+							assert.Equal(t, tc.expected, api.puts[0])
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
+}
