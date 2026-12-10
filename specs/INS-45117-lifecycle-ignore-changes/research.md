@@ -112,3 +112,19 @@ No new finding in the files added or changed by this feature, so nothing was fix
 - **Implementation (2026-12-10)**: `findIgnoredInProperty` no longer returns early on a null plan for primitives and for nested objects (a null plan with a known, non-null configuration is reported with a nil `PlanValue`); `findIgnoredInObjectBlock` reports the whole object when the plan has none and the configuration has one; `overlayRemoteValue` leaves the key out when the remote object holds no value, and keeps the plan value in three cases: sensitive or write-only properties, an object that is not in the remote object at all (nothing is known, so the previous behavior stays: the plan value, or the payload as it is), and the omitted computed attributes of FR-015 (`overlayRemoteValuesKeepingPlan`). Lists keep their result.
 - **Existing weakness seen, not changed**: `validateImmutableProperty` (`openapi/resource_factory.go`, `TypeObject` case) converts the local value of an optional nested object property to a map without a check and panics when the object was never set in the state; the e2e stub for FR-016 therefore keeps the nested object and the primitive in separate swagger files. Out of scope here.
 
+## Backward compatibility verification (2026-12-11, code at `451caf7f` against the fork base `44554369`)
+
+Method: compare the code and tests with the base, run the whole existing suite, instrument a scratch copy to log every activation of the new logic, and run the e2e tests on the older toolchains the fork's CI uses (`.travis.yml`: Go 1.17.x, Terraform 0.13.6).
+
+| Question | Result |
+|---|---|
+| Was any pre-existing test changed to make it pass? | No: 0 lines removed from any test file; the 419 test functions of the base are unchanged and pass (467 now) |
+| Were existing production functions changed? | No: only additions (`common.go` +492 lines, no deletions), plus 1 line replaced in `resource_factory.go` (`checkImmutableFields(...)` became the variant that takes the remote object read once; still one GET before the PUT) and a debug line in `provider.go` |
+| New exported API, signature changes, new dependencies, schema or state changes? | None: no exported identifier added, `go.mod` and `go.sum` unchanged, no schema code touched, no `DiffSuppressFunc` or `CustomizeDiff` in the provider |
+| Does the new logic run for flows that do not use `ignore_changes`? | Not in any base test: the instrumented run of the unit and e2e suites activated it in 26 tests, 25 of them new `ignore_changes` tests and 1 my helper test; none of the fork's existing tests |
+| Behavior changes for users who do not use `ignore_changes` | Only the two documented ones: FR-014 (an attribute with a default removed from the configuration sends its default instead of an empty value) and FR-015 (an attribute computed by the API that is omitted sends the API's current value instead of `false`, `0` or an empty value, top level and nested objects only); the key set of the request is unchanged, only values differ. The debug line `OpenAPI provider engine: version=...` is written at debug level only |
+| `ignore_changes` e2e tests on Terraform 0.13.6 (the CI version; amd64 build run under Rosetta, SHA-256 checked against HashiCorp's `SHA256SUMS`) | 18 of 18 pass (the suite was developed on Terraform 1.12.2) |
+| Go 1.17.13 (the CI version) | Production code builds. **The `openapi` test package did not compile**: `TestEngineVersionLogLineDoesNotLeakBuildSettings` (`openapi/engine_version_test.go:15`) uses `debug.BuildInfo.Settings` and `debug.BuildSetting`, added in Go 1.18. With that field removed the whole unit suite passes on Go 1.17.13 and `tests/e2e` compiles |
+
+Not verified: the full existing e2e suite on Terraform 0.13.6 (only the `ignore_changes` tests were run there; the base-era tests do not touch the new logic), a real CMAPI, and the open question T103 (omitted computed attribute that the API holds as null).
+
