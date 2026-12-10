@@ -3002,3 +3002,93 @@ func TestUpdateIgnoredAttributesMultipleDataCentres(t *testing.T) {
 		assert.Equal(t, "console2", asMap(items[1])["nodeSize"])
 	})
 }
+
+// TestUpdateOmittedAttributeWithDefault covers INS-45117 FR-014: an attribute that has a default value and is removed from
+// the configuration is sent with the planned default, not with the value the API currently holds.
+func TestUpdateOmittedAttributeWithDefault(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreDefaultTierProperty, ignoreOptionalProperty)
+	prior := map[string]string{"id": "id", "string_property": "a", "tier": "premium", "optional_property": "o"}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+
+	t.Run("tier removed from the configuration while the API holds another value: the default is sent, the label change too (FR-014)", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "tier": "gold", "optional_property": "o"}}
+		config := map[string]interface{}{"string_property": "b", "optional_property": "o"}
+		plan := map[string]interface{}{"string_property": "b", "tier": "standard", "optional_property": "o"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, "standard", payload["tier"], "the user's removal is not undone with the API value")
+		assert.Equal(t, "b", payload["string_property"])
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("control: an attribute without a default omitted from the configuration still keeps the API value (FR-011)", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "tier": "premium", "optional_property": "console"}}
+		config := map[string]interface{}{"string_property": "b", "tier": "premium"}
+		plan := map[string]interface{}{"string_property": "b", "tier": "premium", "optional_property": "o"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "console", putPayload(t, client)["optional_property"])
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+}
+
+// TestCreatePayloadFromTerraformConfigDefaultedAttributes covers INS-45117 FR-014: an attribute that has a default value and
+// is null in the configuration is sent with the value the plan shows (the default), at the top level and inside list items.
+// Everything else in the payload is built exactly as before.
+func TestCreatePayloadFromTerraformConfigDefaultedAttributes(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreDefaultTierProperty, ignoreOptionalProperty, ignoreDefaultedItemsProperty)
+	attributes := map[string]string{"id": "id", "string_property": "a"}
+	plan := func(extra map[string]interface{}) map[string]interface{} {
+		result := map[string]interface{}{"string_property": "a"}
+		for k, v := range extra {
+			result[k] = v
+		}
+		return result
+	}
+	payload := func(config, plan map[string]interface{}) map[string]interface{} {
+		return r.createPayloadFromTerraformConfig(newResourceDataWithRaw(t, r, "id", attributes, config, plan))
+	}
+	item := func(name string, level interface{}) map[string]interface{} {
+		result := map[string]interface{}{"name": name}
+		if level != nil {
+			result["level"] = level
+		}
+		return result
+	}
+
+	t.Run("top level attribute with a default, null in the configuration: the default from the plan is sent", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a"}, plan(map[string]interface{}{"tier": "standard"}))
+		assert.Equal(t, "standard", result["tier"])
+	})
+	t.Run("attribute with a default inside the items of a list, null in the configuration: the default from the plan is sent", func(t *testing.T) {
+		config := map[string]interface{}{"string_property": "a", "plans": []interface{}{item("p1", nil), item("p2", "premium")}}
+		result := payload(config, plan(map[string]interface{}{"plans": []interface{}{item("p1", "basic"), item("p2", "premium")}}))
+		plans := result["plans"].([]interface{})
+		assert.Equal(t, "basic", plans[0].(map[string]interface{})["level"])
+		assert.Equal(t, "premium", plans[1].(map[string]interface{})["level"], "a configured value is kept")
+	})
+	t.Run("configured value is kept as written", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a", "tier": "premium"}, plan(map[string]interface{}{"tier": "premium"}))
+		assert.Equal(t, "premium", result["tier"])
+	})
+	t.Run("attribute without a default, null in the configuration: the payload is built as before (zero value)", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a"}, plan(map[string]interface{}{"optional_property": "fromPlan"}))
+		assert.Equal(t, "", result["optional_property"])
+	})
+	t.Run("attribute with a default, null in the configuration and no value in the plan: the payload is built as before", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a"}, plan(nil))
+		assert.Equal(t, "", result["tier"])
+	})
+	t.Run("the create payload is not touched: it comes from the state and already carries the default", func(t *testing.T) {
+		data := newResourceDataWithRaw(t, r, "id", map[string]string{"id": "id", "string_property": "a", "tier": "standard"}, map[string]interface{}{"string_property": "a"}, plan(nil))
+		assert.Equal(t, "standard", r.createPayloadFromLocalStateData(data)["tier"])
+	})
+}

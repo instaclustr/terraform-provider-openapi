@@ -2071,3 +2071,74 @@ func TestOverlayRemoteValuesMultipleDataCentres(t *testing.T) {
 		assert.Equal(t, "api2", item(payload, 1)["nodeSize"])
 	})
 }
+
+// properties with a default value used by the INS-45117 FR-014 tests
+var ignoreDefaultTierProperty = newStringSchemaDefinitionPropertyWithDefaults("tier", "", false, false, "standard")
+var ignoreOptionalComputedWithDefaultProperty = newStringSchemaDefinitionProperty("computed_default", "", false, false, true, false, false, false, false, false, "auto")
+var ignoreDefaultedItemsProperty = newListSchemaDefinitionPropertyWithDefaults("plans", "", false, false, false, nil, TypeObject, &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("name", "", false, false, nil),
+	newStringSchemaDefinitionPropertyWithDefaults("level", "", false, false, "basic"),
+}})
+
+// TestFindIgnoredAttributePathsPropertyWithDefault covers INS-45117 FR-014: an attribute that has a default value and is
+// missing from the configuration is a revert to the default (Terraform plans the default), never an ignored attribute.
+func TestFindIgnoredAttributePathsPropertyWithDefault(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, ignoreOptionalProperty, ignoreDefaultTierProperty, ignoreOptionalComputedWithDefaultProperty, ignoreDefaultedItemsProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	str := cty.StringVal
+	itemType := ty.AttributeType("plans").ElementType()
+	plans := func(name, level cty.Value) cty.Value {
+		return cty.ListVal([]cty.Value{testObjectValue(itemType, map[string]cty.Value{"name": name, "level": level})})
+	}
+	nullString := cty.NullVal(cty.String)
+
+	testCases := []struct {
+		name     string
+		config   map[string]cty.Value
+		plan     map[string]cty.Value
+		expected []ignoredAttribute
+	}{
+		{
+			name:     "default removed from the configuration, the plan shows the default: not ignored",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tier": str("standard")},
+			expected: nil,
+		},
+		{
+			name:     "default removed from the configuration, the plan shows another value: still not ignored (never, Option B)",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tier": str("gold")},
+			expected: nil,
+		},
+		{
+			name:     "attribute without a default omitted from the configuration is still ignored (FR-011 unchanged)",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "optional_property": str("gold")},
+			expected: []ignoredAttribute{{Path: []string{"optional_property"}, PlanValue: "gold"}},
+		},
+		{
+			name:     "attribute with a default and a configured value that differs from the plan is still ignored (ordinary ignore_changes)",
+			config:   map[string]cty.Value{"string_property": str("a"), "tier": str("premium")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tier": str("gold")},
+			expected: []ignoredAttribute{{Path: []string{"tier"}, PlanValue: "gold"}},
+		},
+		{
+			name:     "optional computed attribute with a default, omitted from the configuration: not ignored",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "computed_default": str("auto")},
+			expected: nil,
+		},
+		{
+			name:     "defaulted attribute inside the items of a list, omitted from the configuration: not ignored",
+			config:   map[string]cty.Value{"string_property": str("a"), "plans": plans(str("p1"), nullString)},
+			plan:     map[string]cty.Value{"string_property": str("a"), "plans": plans(str("p1"), str("basic"))},
+			expected: nil,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, findIgnoredAttributePaths(testObjectValue(ty, tc.config), testObjectValue(ty, tc.plan), resourceSchema))
+		})
+	}
+}

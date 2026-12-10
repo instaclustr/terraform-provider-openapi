@@ -1113,6 +1113,21 @@ receive their configured changes in the same apply. Each index is paired with it
 unchanged attributes such as `name`). If an item cannot be paired, for example because its `name` was also changed, the API's
 whole `data_centre` list is kept and a single warning naming the list is logged.
 
+Attributes with a default value: when an attribute that has a `default` in the OpenAPI document is removed from the configuration,
+Terraform plans to set it back to its default and the update now sends that default, whatever the API currently holds. This applies
+to every update, not only to resources that use `ignore_changes`. Before, the update sent an empty value for the attribute and the
+next plan showed the same difference again. For an attribute `tier` with the default `standard` that was `premium` and is now
+removed from the configuration:
+
+| Update request body | Before | Now |
+|---|---|---|
+| `tier` removed from the configuration | `{"label":"b","tier":""}` | `{"label":"b","tier":"standard"}` |
+
+`ignore_changes` is not needed (and not interpreted by the provider) for an omitted attribute that has a default: it is never
+treated as an ignored attribute. If it is listed in `ignore_changes` anyway, Terraform keeps the value from the last refresh in
+the plan and that value is sent, so a change made in the console is kept when the plan is made after a refresh; with
+`-refresh=false` the value stored in the state is sent instead.
+
 ##### <a name="propertyUseCasesSupport">Property use cases</a>
 
 Properties can be defined with different behaviours and constraints. As far as properties for definitions go, the following 

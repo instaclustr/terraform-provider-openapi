@@ -195,7 +195,11 @@ func TestAcc_IgnoreChangesAll(t *testing.T) {
 }
 
 func newIgnoreChangesTestProvider(t *testing.T) (*ignoreChangesAPI, *schema.Provider, string) {
-	swagger := getFileContents(t, "data/gray_box_test_data/ignore-changes/openapi.yaml")
+	return newIgnoreChangesTestProviderWithSwagger(t, "data/gray_box_test_data/ignore-changes/openapi.yaml")
+}
+
+func newIgnoreChangesTestProviderWithSwagger(t *testing.T, swaggerPath string) (*ignoreChangesAPI, *schema.Provider, string) {
+	swagger := getFileContents(t, swaggerPath)
 	api := &ignoreChangesAPI{}
 	apiServer := httptest.NewServer(api.handler(t))
 	apiHost := apiServer.URL[7:]
@@ -673,6 +677,58 @@ func TestAcc_IgnoreChangesMultiDataCentreUnpairable(t *testing.T) {
 				},
 				// the change of the first data centre shown in the plan is not sent: the documented whole-list exception
 				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesRemovedWithDefault covers INS-45117 FR-014: an attribute that has a default value and is removed
+// from the configuration goes back to its default, even though the API holds another value (changed in the console).
+func TestAcc_IgnoreChangesRemovedWithDefault(t *testing.T) {
+	api, provider, swaggerURL := newIgnoreChangesTestProviderWithSwagger(t, "data/gray_box_test_data/ignore-changes-default/openapi.yaml")
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/ignore-changes-default/test_stage_1.tf")},
+			{
+				// someone changes tier in the console, outside Terraform
+				PreConfig: func() { api.changeOutsideTerraform("tier", "gold") },
+				Config:    getFileContents(t, "data/gray_box_test_data/ignore-changes-default/test_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1)
+					assert.Equal(t, map[string]interface{}{"label": "b", "tier": "standard"}, api.puts[0], "the default is sent, not the console value")
+					return nil
+				},
+			},
+		},
+	})
+}
+
+// TestAcc_IgnoreChangesOmittedWithDefault covers INS-45117 FR-014 (T071): an attribute that has a default value is removed from
+// the configuration AND listed in ignore_changes. It is not treated as an ignored attribute by the provider; Terraform core keeps
+// the refreshed value (the console value) in the plan and the update sends the value the plan shows, so the console value is
+// kept and the plan is empty afterwards. With -refresh=false the plan would show the stale state value instead.
+func TestAcc_IgnoreChangesOmittedWithDefault(t *testing.T) {
+	api, provider, swaggerURL := newIgnoreChangesTestProviderWithSwagger(t, "data/gray_box_test_data/ignore-changes-default/openapi.yaml")
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/ignore-changes-default/test_stage_1.tf")},
+			{
+				// someone changes tier in the console, outside Terraform
+				PreConfig: func() { api.changeOutsideTerraform("tier", "gold") },
+				Config:    getFileContents(t, "data/gray_box_test_data/ignore-changes-default/test_stage_3.tf"),
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1)
+					assert.Equal(t, map[string]interface{}{"label": "c", "tier": "gold"}, api.puts[0], "the value the plan shows (the refreshed console value) is sent")
+					return nil
+				},
 			},
 		},
 	})

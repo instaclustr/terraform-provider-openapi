@@ -420,7 +420,10 @@ func findIgnoredInProperty(path []string, property *SpecSchemaDefinitionProperty
 	switch {
 	case isPrimitivePropertyType(property):
 		if configValue.IsNull() {
-			if property.isComputed() {
+			// A null configuration value only comes from ignore_changes for a user-managed attribute without a default
+			// (FR-011). With a default value Terraform fills the plan with the default when the attribute is removed
+			// from the configuration, which is a revert to the default and not ignore_changes (FR-014).
+			if property.isComputed() || property.Default != nil {
 				return nil
 			}
 		} else if configValue.RawEquals(planValue) {
@@ -789,4 +792,43 @@ func getTerraformConfigObject(rawConfig cty.Value) interface{} {
 	}
 
 	return nil // unknown type, default to nil
+}
+
+// applyPlanDefaults completes the object built from the raw configuration (see getTerraformConfigObject) for the attributes
+// that have a default value and are null in the configuration: Terraform plans the default for them, so that is the value the
+// update must send (FR-014), instead of the empty value a null produces in the configuration object. Only primitives with a
+// default are touched, at the top level, inside nested objects and inside the items of lists whose items keep their position
+// (lists flagged to ignore the items order are left as they are, their items cannot be paired by position). Every other
+// attribute, and every case where the plan does not hold a known value, is left exactly as it was.
+func applyPlanDefaults(configObject map[string]interface{}, config, plan cty.Value, resourceSchema *SpecSchemaDefinition) {
+	if resourceSchema == nil || !isKnownObject(config) || !isKnownObject(plan) {
+		return
+	}
+	for _, property := range resourceSchema.Properties {
+		if property.isReadOnly() || property.IsParentProperty {
+			continue
+		}
+		name := property.GetTerraformCompliantPropertyName()
+		if !config.Type().HasAttribute(name) || !plan.Type().HasAttribute(name) {
+			continue
+		}
+		configValue, planValue := config.GetAttr(name), plan.GetAttr(name)
+		switch {
+		case isPrimitivePropertyType(property):
+			if property.Default != nil && configValue.IsNull() && planValue.IsKnown() && !planValue.IsNull() {
+				configObject[name] = getTerraformConfigObject(planValue)
+			}
+		case property.SpecSchemaDefinition != nil && (property.shouldUseLegacyTerraformSDKBlockApproachForComplexObjects() || (property.isArrayProperty() && !property.shouldIgnoreOrder())):
+			configItems, planItems := listItems(configValue), listItems(planValue)
+			payloadItems, ok := configObject[name].([]interface{})
+			if !ok || len(configItems) != len(planItems) || len(payloadItems) != len(configItems) {
+				continue
+			}
+			for index := range configItems {
+				if itemObject, isObject := payloadItems[index].(map[string]interface{}); isObject {
+					applyPlanDefaults(itemObject, configItems[index], planItems[index], property.SpecSchemaDefinition)
+				}
+			}
+		}
+	}
 }

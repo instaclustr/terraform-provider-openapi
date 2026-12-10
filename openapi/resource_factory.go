@@ -592,6 +592,9 @@ func (r resourceFactory) createPayloadFromTerraformConfig(resourceLocalData *sch
 
 	input := map[string]interface{}{}
 	resourceSchema, _ := r.openAPIResource.GetResourceSchema()
+	// An attribute with a default value that was removed from the configuration is planned back to its default: send it
+	// instead of the empty value a null in the configuration would produce (INS-45117, FR-014)
+	applyPlanDefaults(terraformConfigObject, resourceLocalData.GetRawConfig(), resourceLocalData.GetRawPlan(), resourceSchema)
 	for _, property := range resourceSchema.Properties {
 		propertyName := property.Name
 		// ReadOnly properties are not considered for the payload data (including the id if it's computed)
