@@ -102,3 +102,10 @@ No NEEDS CLARIFICATION items remain. Risk to verify with the gray-box e2e test: 
 
 No new finding in the files added or changed by this feature, so nothing was fixed.
 
+## Decision 9 (2026-12-10): ignored attributes that the API does not hold (FR-016)
+
+- **Facts verified** with real Terraform on commit `c5df28f8` (throwaway probe, not kept): with `description = "foo"` and `ignore_changes = [description]`, an API value cleared to null made the PUT carry `description: foo`; an empty string in the API made it carry `""` (correct); a nested `settings` object cleared in the API with `ignore_changes = [settings]` made the PUT carry the configured object. Terraform core keeps the prior state value in the plan for an ignored attribute, and that value is null here; `findIgnoredInProperty` returned nothing for a null plan and `findIgnoredInObjectBlock` for a plan without the object, so the payload built from the raw configuration went out unchanged.
+- **Decision (Option A)**: detect these cases as ignored (a null plan with a known, non-null configuration; a plan without the nested object while the configuration has it) and leave the attribute out of the request, instead of sending the configured value, null or an empty value. Detection refines Decision 1 (the plan no longer has to be non-null). Write-only and sensitive properties, which the API never returns, keep the existing fallback to the plan value, otherwise they would be dropped on every update.
+- **Alternatives considered**: send null (CMAPI may reject null for some fields); send the empty value of the type (the same kind of zero value CMAPI rejected for `tieredStorage` and `tagManagementEnabled`).
+- **Open risk**: that CMAPI treats a missing field as unchanged is not verified (recorded in the spec Assumptions).
+

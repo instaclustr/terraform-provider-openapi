@@ -7,7 +7,9 @@ For each writable property P of a resource being updated, with `Remote(P)` the v
 | Config(P) | Plan(P) | Value sent in PUT |
 |---|---|---|
 | set | equal to config | Config(P) (unchanged behaviour) |
-| set | known, different from config (ignore_changes) | Remote(P); if the API returned none, Plan(P) |
+| set | known, different from config (ignore_changes) | Remote(P) when the API holds a value (an empty string, `false` or `0` included); when the API holds none the attribute is left out of the request (FR-016); write-only or sensitive properties the API never returns: Plan(P) |
+| set | null (Terraform kept a prior null, ignore_changes) | the API holds a value: Remote(P); the API holds none: left out of the request (FR-016) |
+| set (nested object) | no object (ignore_changes on a nested object) | the API object when it holds one; none: the object is left out of the request (FR-016) |
 | set | unknown | Config(P) |
 | null | known, non-null, attribute not computed and without a default value (ignore_changes on an omitted attribute) |
 | null | known, attribute computed by the API (optional computed, no default), at the top level or in a nested object | Remote(P); if the API returned none, Plan(P): never an empty or zero value (FR-015) |
