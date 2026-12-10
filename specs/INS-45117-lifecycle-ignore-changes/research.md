@@ -89,3 +89,16 @@ No NEEDS CLARIFICATION items remain. Risk to verify with the gray-box e2e test: 
 - **Alternatives considered**: send the plan value (stored value): loses a console change with `-refresh=false`; leave the attribute out of the request: relies on CMAPI treating a missing field as unchanged, which was not verified; detect only attributes named in `ignore_changes`: not possible, the provider does not receive that list.
 
 - **Implementation finding (2026-12-10)**: the first version also walked the items of lists. `TestUpdateIgnoredAttributesNestedComputedRegression` and the e2e `TestAcc_ArrayBasedComputedPropertiesUpdateCorrectly` (both protecting commit `7471de73`) failed: a new list item received the computed value of another remote item. FR-015 therefore stops at the top level and nested objects (`findOmittedComputedAttributes` in `openapi/common.go`); computed attributes inside list items keep their previous behavior.
+
+## Quality gates run on the final code (2026-12-10, T092)
+
+`golint` and `gosec` (latest, installed into the scratchpad with Go 1.26.0) run on `feature/INS-45117-ignore_changes_lifecycle` at `c5df28f8`:
+
+| Check | Result |
+|---|---|
+| `golint -set_exit_status ./openapi/...` | clean |
+| `gosec ./openapi/...` | 2 findings, both in the baseline table above: `openapi/openapi_v2_security.go:8` (G101) and `openapi/plugin_config.go:98` (G706) |
+| `gosec ./tests/...` and `.` | `main.go:72` (G706), the baseline finding (reported twice by `./tests/...`, once by `.`); `main.go` is unchanged since the fork base |
+
+No new finding in the files added or changed by this feature, so nothing was fixed.
+

@@ -32,3 +32,25 @@ Prerequisite: a stub swagger with a resource whose `data_centre` list has `x-ter
 4. Ignore `data_centre[0].node_size` and `data_centre[1].node_size`, change a tag on `dc1`: each `node_size` keeps its own API value and the tag change is sent.
 5. Make `dc2` unpairable (change its `name` while ignored): the whole list keeps the API's list and one warning names `data_centre`.
 Run: `go test ./tests/e2e/ -run IgnoreChanges -count=1`.
+
+## Attributes with a default value (FR-014)
+
+Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-default/` (`tier` is optional with the default `standard`).
+
+1. `terraform apply` `test_stage_1.tf` (`label = "a"`, `tier = "premium"`).
+2. Change `tier` to `gold` on the stub (the "console" edit).
+3. Apply `test_stage_2.tf` (`label = "b"`, `tier` removed, no `lifecycle` block). Expected PUT: `{"label":"b","tier":"standard"}`, never `"gold"` and never an empty value, and the next plan is empty.
+4. With `lifecycle { ignore_changes = [tier] }` and `tier` still omitted (`test_stage_3.tf`), after the console edit: the plan shows the refreshed value and that value is sent (`{"label":"c","tier":"gold"}`); with `-refresh=false` the stored value would be sent.
+Run: `go test ./tests/e2e/ -run 'IgnoreChangesRemovedWithDefault|IgnoreChangesOmittedWithDefault' -count=1`.
+
+## Attributes computed by the API (FR-015, the DoorDash case)
+
+Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-computed/` (`tieredStorage` and `tagManagementEnabled` are `x-terraform-computed`).
+
+1. `terraform apply` `test_stage_1.tf` (`label = "a"`, both attributes omitted).
+2. Enable both attributes on the stub (the API or the console does it).
+3. Apply `test_stage_2.tf` (`label = "b"`, both attributes omitted and listed in `ignore_changes`). Expected PUT: `{"label":"b","tieredStorage":true,"tagManagementEnabled":true}`, never `false`, and an empty plan afterwards.
+4. Apply `test_stage_3.tf` (`label = "c"`, same attributes omitted, no `ignore_changes`): the same values are sent.
+Computed attributes inside the items of a list keep their previous behavior (commit 7471de73).
+Run: `go test ./tests/e2e/ -run IgnoreChangesOmittedComputed -count=1`.
+

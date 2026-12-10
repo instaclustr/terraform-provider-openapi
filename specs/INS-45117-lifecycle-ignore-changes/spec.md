@@ -42,6 +42,7 @@
 ### Session 2026-12-10
 
 - Q: When an attribute computed by the API (for example `tieredStorage` or `tagManagementEnabled`, marked `x-terraform-computed`) is missing from the configuration, which value must the update send? → A: The API's current value, read immediately before the update, for every such attribute at the top level and inside nested objects (not inside the items of a list, found while implementing: pairing list items with the API's items re-creates the 7471de73 bug), with or without `ignore_changes` (the plan is identical in both cases, so the provider cannot tell them apart). It must never send an empty or zero value (`false`, `0`, `""`). This closes the case where these attributes are omitted from the configuration and only named in `ignore_changes`.
+- Q: Do FR-014 and FR-015 need acceptance scenarios in User Story 1? → A: Yes: scenarios 7 (an attribute with a default removed from the configuration sends the default) and 8 (omitted attributes computed by the API send the API's current values) were added to User Story 1 (T094, applied directly from the converge finding).
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -61,6 +62,8 @@ A customer manages a cluster with Terraform and lists some attributes in `lifecy
 4. **Given** attribute A is ignored and someone changed A outside Terraform (for example firewall rules edited in the Instaclustr console), **When** the customer changes non-ignored attribute B and applies, **Then** the console's value of A is preserved and B is updated.
 5. **Given** the same outside change but the customer runs the apply with refresh disabled (`-refresh=false`), **When** the update is sent, **Then** A still keeps the value the API currently holds, not the older value stored in state.
 6. **Given** attribute A is in `ignore_changes` but is not set in the configuration, **When** the customer changes non-ignored attribute B and applies, **Then** A keeps its current API value and is not sent as empty or zero.
+7. **Given** an attribute that has a default value and that the API currently holds with another value, **When** the customer removes it from the configuration and applies, **Then** the update sends the default (the value the plan shows), not the API's value and not an empty value, and the next plan is empty (FR-014).
+8. **Given** attributes computed by the API (for example `tieredStorage` and `tagManagementEnabled`) that are omitted from the configuration, with or without `ignore_changes`, **When** the customer changes another attribute and applies, **Then** the update sends the API's current values for them, never `false`, `0` or an empty value, and the next plan is empty (FR-015).
 
 ---
 
