@@ -64,6 +64,10 @@ No new dependencies, no new API calls, Go 1.17 compatible. Base branch is `featu
 
 An attribute that has a default value in the OpenAPI document and is removed from the configuration is no longer treated as an ignored attribute, and the update now sends its default (the value the plan shows) instead of an empty value. This is a change for every update, not only for `ignore_changes` users: before, `{"label":"b","tier":""}` was sent and the next plan showed the same difference; now `{"label":"b","tier":"standard"}` is sent and the plan settles. Create is unchanged. Tests: `TestFindIgnoredAttributePathsPropertyWithDefault`, `TestUpdateOmittedAttributeWithDefault`, `TestCreatePayloadFromTerraformConfigDefaultedAttributes` and the gray-box `TestAcc_IgnoreChangesRemovedWithDefault` and `TestAcc_IgnoreChangesOmittedWithDefault`. Lists flagged `x-terraform-ignore-order` are not covered by the nested part of the change.
 
+## Attributes computed by the API that are omitted (FR-015)
+
+An attribute marked `x-terraform-computed` (for example `tieredStorage` and `tagManagementEnabled`) that is missing from the configuration is sent with the value the API currently holds, read just before the update, instead of `false`, `0` or an empty value, which CMAPI rejected. This applies to every update, with or without `ignore_changes` (the DoorDash case), at the top level and inside nested objects; computed attributes inside list items keep their previous behavior (commit 7471de73). Tests: `TestFindOmittedComputedAttributes`, `TestUpdateOmittedComputedAttributes` and the gray-box `TestAcc_IgnoreChangesOmittedComputed`.
+
 ## Type of change
 
 - [ ] New feature (change that adds new functionality)

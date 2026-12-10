@@ -14,7 +14,7 @@ No persisted data changes. Concepts used by the design:
 
 - Read-only properties never enter the payload (unchanged).
 - Unknown plan values never mark a path as ignored.
-- Null config value on an attribute computed by the API (optional computed, no default): not an ignored attribute, but the update sends the API's current value read just before it (the Remote object), falling back to the plan value when the API returned none, never an empty or zero value (FR-015).
+- Null config value on an attribute computed by the API (optional computed, no default) at the top level or inside a nested object (not inside list items): not an ignored attribute, but the update sends the API's current value read just before it (the Remote object), falling back to the plan value when the API returned none, never an empty or zero value (FR-015).
 - Null config value: ignored only when the attribute is not computed, has no default value (an attribute with a default and a null config is a revert to the default, FR-014) and the plan value is known and non-null (for a non-computed attribute this combination can only come from `ignore_changes`); for computed attributes behaviour is unchanged (null config with a prior-state plan value is normal there).
 - Detection compares `cty.Value`s (`IsNull`, `IsKnown`, `RawEquals`) so null and unknown are never confused with zero values.
 - Overlay writes use API property names, translated from Terraform names through the resource schema.
