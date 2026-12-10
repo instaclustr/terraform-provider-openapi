@@ -60,6 +60,10 @@ No new dependencies, no new API calls, Go 1.17 compatible. Base branch is `featu
 
 `ignore_changes` also works with several items of an order-insensitive list, for example `data_centre[0]` and `data_centre[1]`: each listed index is paired with its own prior item and keeps its own API value, a whole item such as `data_centre[1]` keeps the API's value for every attribute that differs, and the other data centres still get their configured changes. An item that cannot be paired falls back to the whole list once, with one warning. Tests: unit tests in `openapi/common_test.go` and `openapi/resource_factory_test.go`, and gray-box e2e `TestAcc_IgnoreChangesMultiDataCentre` and `TestAcc_IgnoreChangesMultiDataCentreUnpairable`. No production code change was needed: the new tests pin the existing behavior.
 
+## Attributes with a default value (FR-014)
+
+An attribute that has a default value in the OpenAPI document and is removed from the configuration is no longer treated as an ignored attribute, and the update now sends its default (the value the plan shows) instead of an empty value. This is a change for every update, not only for `ignore_changes` users: before, `{"label":"b","tier":""}` was sent and the next plan showed the same difference; now `{"label":"b","tier":"standard"}` is sent and the plan settles. Create is unchanged. Tests: `TestFindIgnoredAttributePathsPropertyWithDefault`, `TestUpdateOmittedAttributeWithDefault`, `TestCreatePayloadFromTerraformConfigDefaultedAttributes` and the gray-box `TestAcc_IgnoreChangesRemovedWithDefault` and `TestAcc_IgnoreChangesOmittedWithDefault`. Lists flagged `x-terraform-ignore-order` are not covered by the nested part of the change.
+
 ## Type of change
 
 - [ ] New feature (change that adds new functionality)
