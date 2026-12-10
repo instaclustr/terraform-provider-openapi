@@ -10,6 +10,7 @@ For each writable property P of a resource being updated, with `Remote(P)` the v
 | set | known, different from config (ignore_changes) | Remote(P); if the API returned none, Plan(P) |
 | set | unknown | Config(P) |
 | null | known, non-null, attribute not computed and without a default value (ignore_changes on an omitted attribute) |
+| null | known, attribute computed by the API (optional computed, no default) | Remote(P); if the API returned none, Plan(P): never an empty or zero value (FR-015) |
 | null | the attribute's default value (attribute with a default removed from the configuration) | Plan(P), the default: not ignored, the API's value is not used (FR-014) | Remote(P); if the API returned none, Plan(P) |
 | null | any other | unchanged behaviour |
 | item of a list (for example `data_centre[1]`), config differs from plan inside the paired item | known, differs | Remote values for the differing attributes of that item (nested lists included); the other items of the list keep Config |
