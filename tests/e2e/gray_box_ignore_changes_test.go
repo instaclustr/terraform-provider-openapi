@@ -733,3 +733,40 @@ func TestAcc_IgnoreChangesOmittedWithDefault(t *testing.T) {
 		},
 	})
 }
+
+// TestAcc_IgnoreChangesOmittedComputed covers INS-45117 FR-015 (the DoorDash case): attributes computed by the API
+// (x-terraform-computed: tieredStorage, tagManagementEnabled) that are missing from the configuration, with or without
+// ignore_changes, are sent with the value the API holds and never with false.
+func TestAcc_IgnoreChangesOmittedComputed(t *testing.T) {
+	api, provider, swaggerURL := newIgnoreChangesTestProviderWithSwagger(t, "data/gray_box_test_data/ignore-changes-computed/openapi.yaml")
+	resource.Test(t, resource.TestCase{
+		IsUnitTest:                true,
+		ProviderFactories:         testAccProviders(provider),
+		PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+		PreventPostDestroyRefresh: true,
+		Steps: []resource.TestStep{
+			{Config: getFileContents(t, "data/gray_box_test_data/ignore-changes-computed/test_stage_1.tf")},
+			{
+				// the API (or someone in the console) enables both features, outside Terraform
+				PreConfig: func() {
+					api.changeOutsideTerraform("tieredStorage", true)
+					api.changeOutsideTerraform("tagManagementEnabled", true)
+				},
+				Config: getFileContents(t, "data/gray_box_test_data/ignore-changes-computed/test_stage_2.tf"),
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 1)
+					assert.Equal(t, map[string]interface{}{"label": "b", "tieredStorage": true, "tagManagementEnabled": true}, api.puts[0], "ignore_changes named, attributes omitted")
+					return nil
+				},
+			},
+			{
+				Config: getFileContents(t, "data/gray_box_test_data/ignore-changes-computed/test_stage_3.tf"),
+				Check: func(s *terraform.State) error {
+					assert.Len(t, api.puts, 2)
+					assert.Equal(t, map[string]interface{}{"label": "c", "tieredStorage": true, "tagManagementEnabled": true}, api.puts[1], "no ignore_changes at all, attributes omitted")
+					return nil
+				},
+			},
+		},
+	})
+}

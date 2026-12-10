@@ -245,6 +245,16 @@ func (r resourceFactory) update(data *schema.ResourceData, i interface{}) error 
 		overlayRemoteValues(requestPayload, remoteData, resourceSchema, ignored)
 	}
 
+	// Attributes computed by the API that are missing from the configuration (for instance tieredStorage, marked with
+	// x-terraform-computed) are planned with their prior value, whether or not they are named in ignore_changes, but the
+	// payload would carry the zero value of their type for them. Send the value the API currently holds instead, so the
+	// update leaves them unchanged (INS-45117, FR-015).
+	omittedComputed := findOmittedComputedAttributes(data.GetRawConfig(), data.GetRawPlan(), resourceSchema)
+	if len(omittedComputed) > 0 {
+		log.Printf("[DEBUG] [resource='%s'] sending the current API value for the computed attribute(s) missing from the configuration: %v", resourceName, ignoredAttributeNames(omittedComputed))
+		overlayRemoteValues(requestPayload, remoteData, resourceSchema, omittedComputed)
+	}
+
 	if err := r.checkImmutableFieldsWithRemote(data, remoteData, ignored); err != nil {
 		return err
 	}

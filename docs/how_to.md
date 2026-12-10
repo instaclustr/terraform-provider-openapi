@@ -1128,6 +1128,20 @@ treated as an ignored attribute. If it is listed in `ignore_changes` anyway, Ter
 the plan and that value is sent, so a change made in the console is kept when the plan is made after a refresh; with
 `-refresh=false` the value stored in the state is sent instead.
 
+Attributes computed by the API: an attribute marked `x-terraform-computed` (for example `tieredStorage` or `tagManagementEnabled`)
+that is missing from the configuration is left unchanged by the update: the request carries the value the API currently holds,
+read just before the update, and never `false`, `0` or an empty value. This applies to every update, with or without
+`ignore_changes` (Terraform plans the same value in both cases, so listing these attributes in `ignore_changes` is not needed).
+Before, an omitted `tieredStorage` that was `true` on the cluster was sent as `false` and CMAPI rejected the update:
+
+| Update request body | Before | Now |
+|---|---|---|
+| `tieredStorage` and `tagManagementEnabled` omitted, cluster has both `true` | `{"label":"b","tieredStorage":false,"tagManagementEnabled":false}` | `{"label":"b","tieredStorage":true,"tagManagementEnabled":true}` |
+
+A value set in the configuration is sent as written. The rule covers attributes at the top level of the resource and inside nested
+objects; computed attributes inside the items of a list keep their previous behavior, as the items of a list can be added, removed
+or moved and cannot be paired with the API's items reliably.
+
 ##### <a name="propertyUseCasesSupport">Property use cases</a>
 
 Properties can be defined with different behaviours and constraints. As far as properties for definitions go, the following 

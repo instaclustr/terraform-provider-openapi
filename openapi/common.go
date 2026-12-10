@@ -832,3 +832,48 @@ func applyPlanDefaults(configObject map[string]interface{}, config, plan cty.Val
 		}
 	}
 }
+
+// findOmittedComputedAttributes reports the attributes computed by the API (optional computed, for instance marked with
+// x-terraform-computed, and without a default value) that are missing from the configuration while the plan holds a known,
+// non-null value for them (FR-015). Terraform plans the prior value of such an attribute whether or not it is named in
+// ignore_changes, and the payload built from the raw configuration would send the zero value of its type (false, 0 or an empty
+// string) for it, which CMAPI rejects, so the update sends the value the API currently holds instead (see overlayRemoteValues).
+// The paths use Terraform attribute names and the index of the single item Terraform uses to represent a nested object, like
+// findIgnoredAttributePaths. The walk covers the top level and nested objects. It deliberately does not walk the items of lists:
+// the items of a list can be added, removed or moved, so a remote item cannot be paired with a configured one reliably, and
+// taking the value of another item is the bug fixed by commit 7471de73 (nested computed properties within array objects
+// defaulting to unexpected values on move).
+func findOmittedComputedAttributes(config, plan cty.Value, resourceSchema *SpecSchemaDefinition) []ignoredAttribute {
+	return findOmittedComputedInObject(nil, config, plan, resourceSchema)
+}
+
+func findOmittedComputedInObject(path []string, config, plan cty.Value, resourceSchema *SpecSchemaDefinition) []ignoredAttribute {
+	if resourceSchema == nil || !isKnownObject(config) || !isKnownObject(plan) {
+		return nil
+	}
+	var omitted []ignoredAttribute
+	for _, property := range resourceSchema.Properties {
+		if property.isReadOnly() || property.IsParentProperty {
+			continue
+		}
+		name := property.GetTerraformCompliantPropertyName()
+		if !config.Type().HasAttribute(name) || !plan.Type().HasAttribute(name) {
+			continue
+		}
+		configValue, planValue := config.GetAttr(name), plan.GetAttr(name)
+		propertyPath := appendPath(path, name)
+		switch {
+		case isPrimitivePropertyType(property):
+			if property.IsOptionalComputed() && configValue.IsNull() && planValue.IsKnown() && !planValue.IsNull() {
+				omitted = append(omitted, ignoredAttribute{Path: propertyPath, PlanValue: getTerraformConfigObject(planValue)})
+			}
+		case property.SpecSchemaDefinition != nil && property.shouldUseLegacyTerraformSDKBlockApproachForComplexObjects():
+			configItems, planItems := listItems(configValue), listItems(planValue)
+			if len(configItems) != 1 || len(planItems) != 1 {
+				continue
+			}
+			omitted = append(omitted, findOmittedComputedInObject(appendPath(propertyPath, "0"), configItems[0], planItems[0], property.SpecSchemaDefinition)...)
+		}
+	}
+	return omitted
+}

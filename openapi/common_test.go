@@ -2142,3 +2142,119 @@ func TestFindIgnoredAttributePathsPropertyWithDefault(t *testing.T) {
 		})
 	}
 }
+
+// optional computed properties (x-terraform-computed, no default) used by the INS-45117 FR-015 tests
+var omittedTieredStorageProperty = newBoolSchemaDefinitionProperty("tieredStorage", "", false, false, true, false, false, false, false, false, nil)
+var omittedTagManagementProperty = newBoolSchemaDefinitionProperty("tagManagementEnabled", "", false, false, true, false, false, false, false, false, nil)
+var omittedComputedItemSchema = &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("name", "", false, false, nil),
+	newStringSchemaDefinitionProperty("usage", "", false, false, true, false, false, false, false, false, nil),
+}}
+var omittedComputedItemsProperty = newListSchemaDefinitionPropertyWithDefaults("nodes", "", false, false, false, nil, TypeObject, omittedComputedItemSchema)
+var omittedComputedUnorderedItemsProperty = func() *SpecSchemaDefinitionProperty {
+	p := newListSchemaDefinitionPropertyWithDefaults("unordered_nodes", "", false, false, false, nil, TypeObject, omittedComputedItemSchema)
+	p.IgnoreItemsOrder = true
+	return p
+}()
+
+// TestFindOmittedComputedAttributes covers INS-45117 FR-015: an attribute computed by the API that is missing from the
+// configuration (and has a known plan value) is reported, so the update can send the API's current value for it.
+func TestFindOmittedComputedAttributes(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, omittedTieredStorageProperty, omittedTagManagementProperty, ignoreOptionalComputedProperty,
+		ignoreOptionalProperty, ignoreDefaultTierProperty, omittedComputedItemsProperty, omittedComputedUnorderedItemsProperty, ignoreObjectProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	str, yes, no := cty.StringVal, cty.True, cty.False
+	nodeType := ty.AttributeType("nodes").ElementType()
+	unorderedType := ty.AttributeType("unordered_nodes").ElementType()
+	nodes := func(typ cty.Type, usage cty.Value) cty.Value {
+		return cty.ListVal([]cty.Value{testObjectValue(typ, map[string]cty.Value{"name": str("n1"), "usage": usage})})
+	}
+	nullString := cty.NullVal(cty.String)
+	settingsType := ty.AttributeType("settings").ElementType()
+	settings := func(computed cty.Value) cty.Value {
+		return cty.ListVal([]cty.Value{testObjectValue(settingsType, map[string]cty.Value{"field": str("f"), "computed_field": computed})})
+	}
+
+	testCases := []struct {
+		name     string
+		config   map[string]cty.Value
+		plan     map[string]cty.Value
+		expected []ignoredAttribute
+	}{
+		{
+			name:     "computed bool omitted, the plan holds the prior value: reported (the DoorDash case)",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tiered_storage": yes},
+			expected: []ignoredAttribute{{Path: []string{"tiered_storage"}, PlanValue: true}},
+		},
+		{
+			name:   "two computed attributes omitted at once",
+			config: map[string]cty.Value{"string_property": str("a")},
+			plan:   map[string]cty.Value{"string_property": str("a"), "tiered_storage": yes, "tag_management_enabled": yes},
+			expected: []ignoredAttribute{
+				{Path: []string{"tiered_storage"}, PlanValue: true},
+				{Path: []string{"tag_management_enabled"}, PlanValue: true},
+			},
+		},
+		{
+			name:     "computed string omitted",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "optional_computed_property": str("computedByAPI")},
+			expected: []ignoredAttribute{{Path: []string{"optional_computed_property"}, PlanValue: "computedByAPI"}},
+		},
+		{
+			name:     "computed attribute set in the configuration: nothing to report",
+			config:   map[string]cty.Value{"string_property": str("a"), "tiered_storage": no},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tiered_storage": no},
+			expected: nil,
+		},
+		{
+			name:     "computed attribute with an unknown plan value (resource not created yet): nothing to report",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tiered_storage": cty.UnknownVal(cty.Bool)},
+			expected: nil,
+		},
+		{
+			name:     "computed attribute with a null plan value: nothing to report",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a")},
+			expected: nil,
+		},
+		{
+			name:     "attribute with a default value is not reported (it follows FR-014)",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "tier": str("standard")},
+			expected: nil,
+		},
+		{
+			name:     "attribute that is not computed is not reported (it follows FR-011)",
+			config:   map[string]cty.Value{"string_property": str("a")},
+			plan:     map[string]cty.Value{"string_property": str("a"), "optional_property": str("prior")},
+			expected: nil,
+		},
+		{
+			name:     "computed attribute inside a nested object: reported with the object index",
+			config:   map[string]cty.Value{"string_property": str("a"), "settings": settings(nullString)},
+			plan:     map[string]cty.Value{"string_property": str("a"), "settings": settings(str("fromAPI"))},
+			expected: []ignoredAttribute{{Path: []string{"settings", "0", "computed_field"}, PlanValue: "fromAPI"}},
+		},
+		{
+			name:     "computed attribute inside the items of a list: not reported, a remote item cannot be paired reliably (commit 7471de73)",
+			config:   map[string]cty.Value{"string_property": str("a"), "nodes": nodes(nodeType, nullString)},
+			plan:     map[string]cty.Value{"string_property": str("a"), "nodes": nodes(nodeType, str("hot"))},
+			expected: nil,
+		},
+		{
+			name:     "list flagged to ignore the items order: its items are not paired by position, nothing is reported",
+			config:   map[string]cty.Value{"string_property": str("a"), "unordered_nodes": nodes(unorderedType, nullString)},
+			plan:     map[string]cty.Value{"string_property": str("a"), "unordered_nodes": nodes(unorderedType, str("hot"))},
+			expected: nil,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tc.expected, findOmittedComputedAttributes(testObjectValue(ty, tc.config), testObjectValue(ty, tc.plan), resourceSchema))
+		})
+	}
+}

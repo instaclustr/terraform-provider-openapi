@@ -3092,3 +3092,62 @@ func TestCreatePayloadFromTerraformConfigDefaultedAttributes(t *testing.T) {
 		assert.Equal(t, "standard", r.createPayloadFromLocalStateData(data)["tier"])
 	})
 }
+
+// TestUpdateOmittedComputedAttributes covers INS-45117 FR-015 through update(): an attribute computed by the API that is
+// missing from the configuration is sent with the value the API currently holds, never with an empty or zero value.
+func TestUpdateOmittedComputedAttributes(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, omittedTieredStorageProperty, omittedTagManagementProperty)
+	prior := map[string]string{"id": "id", "string_property": "a", "tiered_storage": "true", "tag_management_enabled": "true"}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+	newClient := func(remote map[string]interface{}) *clientOpenAPIStub {
+		remote["id"] = "id"
+		return &clientOpenAPIStub{responsePayload: remote}
+	}
+
+	t.Run("both attributes omitted, the plan holds the prior values: the API values are sent, not false (the DoorDash case)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "tieredStorage": true, "tagManagementEnabled": true})
+		config := map[string]interface{}{"string_property": "b"}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": true, "tag_management_enabled": true}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, true, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+		assert.Equal(t, "b", payload["string_property"], "the changed attribute is still sent")
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("stale state, as with -refresh=false: the value the API holds now is sent (FR-010)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "tieredStorage": true, "tagManagementEnabled": true})
+		config := map[string]interface{}{"string_property": "b"}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": false, "tag_management_enabled": false}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, true, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+	})
+	t.Run("an attribute set explicitly to false in the configuration is sent as configured", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "tieredStorage": true, "tagManagementEnabled": true})
+		config := map[string]interface{}{"string_property": "b", "tiered_storage": false}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": false, "tag_management_enabled": true}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, false, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+	})
+	t.Run("the API returns no value for the attribute: the plan value is sent, not a zero value", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a"})
+		config := map[string]interface{}{"string_property": "b"}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": true, "tag_management_enabled": true}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, true, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+	})
+}
