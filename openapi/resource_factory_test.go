@@ -3290,3 +3290,57 @@ func TestUpdateOmittedComputedLists(t *testing.T) {
 		assert.Equal(t, true, payload["dataCentres"].([]interface{})[0].(map[string]interface{})["tagManagementEnabled"])
 	})
 }
+
+// TestUpdateOmittedComputedListInsideSingleItem covers INS-45117 FR-017 inside the single item of a list with maxItems 1 (the
+// real data_centre of the Kafka cluster): an omitted computed list inside the item (aws_settings) is sent with the API's list
+// when the API item holds it, and left out of the item when it does not, never as [].
+func TestUpdateOmittedComputedListInsideSingleItem(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, computedListSingleItemDataCentreProperty)
+	prior := map[string]string{
+		"id": "id", "string_property": "a",
+		"data_centre.#": "1", "data_centre.0.name": "dc1", "data_centre.0.tag_management_enabled": "true",
+		"data_centre.0.aws_settings.#": "1", "data_centre.0.aws_settings.0.vpc_id": "vpc-1",
+	}
+	awsFromAPI := []interface{}{map[string]interface{}{"vpcId": "vpc-1"}}
+	config := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{"name": "dc1"}}}
+	plan := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{
+		"name": "dc1", "tag_management_enabled": true, "aws_settings": []interface{}{map[string]interface{}{"vpc_id": "vpc-1"}}}}}
+	updateWith := func(t *testing.T, apiItem map[string]interface{}, configToUse, planToUse map[string]interface{}) map[string]interface{} {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "dataCentres": []interface{}{apiItem}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configToUse, planToUse, client))
+		payload, ok := client.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", client.putPayloadReceived) {
+			t.FailNow()
+		}
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+		return payload["dataCentres"].([]interface{})[0].(map[string]interface{})
+	}
+
+	t.Run("the API item holds the list: it is sent inside the item, together with the scalar", func(t *testing.T) {
+		item := updateWith(t, map[string]interface{}{"name": "dc1", "tagManagementEnabled": true, "awsSettings": awsFromAPI}, config, plan)
+		assert.Equal(t, awsFromAPI, item["awsSettings"])
+		assert.Equal(t, true, item["tagManagementEnabled"])
+		assert.Equal(t, "dc1", item["name"])
+	})
+	t.Run("the API item holds no list (absent, null or empty): the key is left out of the item, never []", func(t *testing.T) {
+		for name, holds := range map[string]interface{}{"absent": "absent", "null": nil, "empty": []interface{}{}} {
+			apiItem := map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}
+			if holds != "absent" {
+				apiItem["awsSettings"] = holds
+			}
+			item := updateWith(t, apiItem, config, plan)
+			assert.NotContains(t, item, "awsSettings", name)
+			assert.Equal(t, true, item["tagManagementEnabled"], name)
+		}
+	})
+	t.Run("a list written in the configuration inside the item is sent as written", func(t *testing.T) {
+		configWithList := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{
+			"name": "dc1", "aws_settings": []interface{}{map[string]interface{}{"vpc_id": "vpc-9"}}}}}
+		planWithList := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{
+			"name": "dc1", "tag_management_enabled": true, "aws_settings": []interface{}{map[string]interface{}{"vpc_id": "vpc-9"}}}}}
+		item := updateWith(t, map[string]interface{}{"name": "dc1", "tagManagementEnabled": true, "awsSettings": awsFromAPI}, configWithList, planWithList)
+		assert.Equal(t, []interface{}{map[string]interface{}{"vpcId": "vpc-9"}}, item["awsSettings"])
+	})
+}

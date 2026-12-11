@@ -104,6 +104,13 @@ definitions:
         x-terraform-computed: true
         x-terraform-field-name: tag_management_enabled
         type: "boolean"
+      awsSettings:
+        x-terraform-computed: true
+        x-insta-unchangeable: true
+        maxItems: 1
+        type: "array"
+        items:
+          $ref: "#/definitions/ProviderAwsSettingsV2"
   KafkaTieredStorageV2:
     type: "object"
     properties:
@@ -115,4 +122,9 @@ definitions:
       confirmationEmail:
         type: "string"
       confirmationPhoneNumber:
+        type: "string"
+  ProviderAwsSettingsV2:
+    type: "object"
+    properties:
+      vpcId:
         type: "string"

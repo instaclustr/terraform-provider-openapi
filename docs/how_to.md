@@ -1144,6 +1144,15 @@ objects and inside the single item of a list that can hold only one item (`maxIt
 several items keep their previous behavior, as those items can be added, removed or moved and cannot be paired with the API's
 items reliably.
 
+Which clusters this covers depends on the CMAPI document, not on the provider: it applies when the `dataCentres` property of the
+resource's cluster definition declares `maxItems: 1`. In the CMAPI document of 2026-12-11 that is the case for Kafka, Kafka
+Connect, Kafka diskless, ClickHouse, OpenSearch, MongoDB, Couchbase, ZooKeeper and MCP gateway clusters. It is **not** the case for
+Cassandra, Redis, Valkey, PostgreSQL and Cadence clusters, whose data centre list can hold several items (or does not declare a
+limit; for Cassandra, Redis, Valkey and Cadence it is also flagged `x-terraform-ignore-order`). For those, a computed attribute
+inside `data_centre` that is omitted from the configuration, such as `tag_management_enabled`, is still sent as before. To check
+a resource, search the CMAPI document (`/cluster-management/v2/swagger-for-terraform.yaml`) for the `dataCentres` property of its
+create definition and look for `maxItems`.
+
 Lists computed by the API: a list marked `x-terraform-computed` that is omitted from the configuration (for example
 `tiered_storage`, `two_factor_delete` or `client_telemetry` of a Kafka cluster) is no longer sent as an empty list. The update
 sends the list the API currently holds, read just before the update, or leaves the key out of the request when the API holds no

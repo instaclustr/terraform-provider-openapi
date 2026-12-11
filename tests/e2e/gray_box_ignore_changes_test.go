@@ -845,7 +845,11 @@ func TestAcc_IgnoreChangesRemoteUnset(t *testing.T) {
 func TestAcc_IgnoreChangesOmittedComputedList(t *testing.T) {
 	dir := "data/gray_box_test_data/ignore-changes-computed-list/"
 	apiLists := func(api *ignoreChangesAPI, holdLists bool) {
-		api.changeOutsideTerraform("dataCentres", []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}})
+		dc := map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}
+		if holdLists {
+			dc["awsSettings"] = []interface{}{map[string]interface{}{"vpcId": "vpc-1"}}
+		}
+		api.changeOutsideTerraform("dataCentres", []interface{}{dc})
 		if holdLists {
 			api.changeOutsideTerraform("tieredStorage", []interface{}{map[string]interface{}{"bucket": "b1"}})
 			api.changeOutsideTerraform("twoFactorDelete", []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c", "confirmationPhoneNumber": "123"}})
@@ -855,6 +859,7 @@ func TestAcc_IgnoreChangesOmittedComputedList(t *testing.T) {
 		}
 	}
 	dataCentre := []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}}
+	dataCentreWithAws := []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true, "awsSettings": []interface{}{map[string]interface{}{"vpcId": "vpc-1"}}}}
 	testCases := []struct {
 		name      string
 		holdLists bool
@@ -864,7 +869,7 @@ func TestAcc_IgnoreChangesOmittedComputedList(t *testing.T) {
 			name:      "the API holds both lists",
 			holdLists: true,
 			expected: func(label string) map[string]interface{} {
-				return map[string]interface{}{"label": label, "dataCentres": dataCentre,
+				return map[string]interface{}{"label": label, "dataCentres": dataCentreWithAws,
 					"tieredStorage":   []interface{}{map[string]interface{}{"bucket": "b1"}},
 					"twoFactorDelete": []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c", "confirmationPhoneNumber": "123"}}}
 			},
