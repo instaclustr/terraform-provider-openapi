@@ -4036,3 +4036,46 @@ func TestGetResourceOverrideHost(t *testing.T) {
 		})
 	})
 }
+
+// TestCreateSchemaDefinitionPropertyMaxItems covers INS-45117 (FR-015, FR-017): the maxItems of an array property is kept, so a
+// list that can hold only one item is known to the provider.
+func TestCreateSchemaDefinitionPropertyMaxItems(t *testing.T) {
+	r := SpecV2Resource{}
+	arrayOfStrings := func(maxItems *int64) spec.Schema {
+		return spec.Schema{SchemaProps: spec.SchemaProps{
+			Type:     spec.StringOrArray{"array"},
+			MaxItems: maxItems,
+			Items:    &spec.SchemaOrArray{Schema: &spec.Schema{SchemaProps: spec.SchemaProps{Type: spec.StringOrArray{"string"}}}},
+		}}
+	}
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	t.Run("maxItems 1 is kept and the list holds at most one item", func(t *testing.T) {
+		property, err := r.createSchemaDefinitionProperty("list", arrayOfStrings(int64Ptr(1)), []string{})
+		assert.NoError(t, err)
+		if assert.NotNil(t, property.MaxItems) {
+			assert.Equal(t, int64(1), *property.MaxItems)
+		}
+		assert.True(t, property.holdsAtMostOneItem())
+	})
+	t.Run("maxItems 3 is kept and the list can hold several items", func(t *testing.T) {
+		property, err := r.createSchemaDefinitionProperty("list", arrayOfStrings(int64Ptr(3)), []string{})
+		assert.NoError(t, err)
+		if assert.NotNil(t, property.MaxItems) {
+			assert.Equal(t, int64(3), *property.MaxItems)
+		}
+		assert.False(t, property.holdsAtMostOneItem())
+	})
+	t.Run("maxItems not declared stays nil and the list can hold several items", func(t *testing.T) {
+		property, err := r.createSchemaDefinitionProperty("list", arrayOfStrings(nil), []string{})
+		assert.NoError(t, err)
+		assert.Nil(t, property.MaxItems)
+		assert.False(t, property.holdsAtMostOneItem())
+	})
+	t.Run("a property that is not an array has no maxItems", func(t *testing.T) {
+		property, err := r.createSchemaDefinitionProperty("name", spec.Schema{SchemaProps: spec.SchemaProps{Type: spec.StringOrArray{"string"}}}, []string{})
+		assert.NoError(t, err)
+		assert.Nil(t, property.MaxItems)
+		assert.False(t, property.holdsAtMostOneItem())
+	})
+}

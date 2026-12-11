@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"github.com/dikhan/terraform-provider-openapi/v3/openapi/openapierr"
 	"github.com/go-openapi/spec"
+	"github.com/hashicorp/go-cty/cty"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/stretchr/testify/assert"
 	"io/ioutil"
 	"log"
@@ -2646,4 +2648,699 @@ func testCreateSubResourceFactory(t *testing.T, path string, parentResourceNames
 	specResource.parentResourceNames = parentResourceNames
 	specResource.fullParentResourceName = fullParentResourceName
 	return newResourceFactory(specResource), resourceData
+}
+
+// TestUpdateIgnoredAttributes covers INS-45117: attributes in lifecycle ignore_changes must be sent with the value the
+// API currently holds, never the value in the configuration, while the other attributes are updated normally.
+func TestUpdateIgnoredAttributes(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	optionalProperty := newStringSchemaDefinitionPropertyWithDefaults("optional_property", "", false, false, nil)
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreIntProperty, optionalProperty)
+	prior := map[string]string{"id": "id", "string_property": "priorValue", "int_property": "10"}
+
+	newClient := func(remote map[string]interface{}) *clientOpenAPIStub {
+		remote["id"] = "id"
+		return &clientOpenAPIStub{responsePayload: remote}
+	}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+
+	t.Run("ignored attribute is sent with the API value and the changed attribute with the new value (also required attributes)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "priorValue", "int_property": float64(10)})
+		config := map[string]interface{}{"string_property": "newValueFromHCL", "int_property": 11}
+		plan := map[string]interface{}{"string_property": "priorValue", "int_property": 11}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, "priorValue", payload["string_property"])
+		assert.Equal(t, 11, payload["int_property"])
+		assert.Equal(t, 1, client.getCalls, "the remote object must be read exactly once, before the PUT")
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("console change is preserved even when the state is stale, as with -refresh=false (FR-010)", func(t *testing.T) {
+		// state and plan still hold priorValue but the API now holds consoleValue
+		client := newClient(map[string]interface{}{"string_property": "consoleValue", "int_property": float64(10)})
+		config := map[string]interface{}{"string_property": "newValueFromHCL", "int_property": 11}
+		plan := map[string]interface{}{"string_property": "priorValue", "int_property": 11}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "consoleValue", putPayload(t, client)["string_property"])
+	})
+	t.Run("ignored attribute omitted from the configuration is sent with the API value, not an empty value (FR-011)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "priorValue", "int_property": float64(10), "optional_property": "consoleValue"})
+		config := map[string]interface{}{"string_property": "priorValue", "int_property": 11}
+		plan := map[string]interface{}{"string_property": "priorValue", "int_property": 11, "optional_property": "priorOptional"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", map[string]string{"id": "id", "string_property": "priorValue", "int_property": "10", "optional_property": "priorOptional"}, config, plan, client))
+		assert.Equal(t, "consoleValue", putPayload(t, client)["optional_property"])
+	})
+}
+
+// TestUpdateIgnoredAttributesNestedComputedRegression: a computed attribute inside the items of a list, which the config
+// leaves null while the plan carries the computed value, is NOT an ignored attribute (the case fixed by commit
+// 7471de73). The payload must be identical to the one built when the plan equals the config.
+func TestUpdateIgnoredAttributesNestedComputedRegression(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreListOfObjectsProperty)
+	prior := map[string]string{"id": "id", "string_property": "a", "items.#": "1", "items.0.field": "a", "items.0.computed_field": "computedByAPI"}
+	ty := testImpliedType(t, readOnlyIDProperty, ignoreStringProperty, ignoreListOfObjectsProperty)
+	itemType := ty.AttributeType("items").ElementType()
+	config := testObjectValue(ty, map[string]cty.Value{
+		"string_property": cty.StringVal("a"),
+		"items":           cty.ListVal([]cty.Value{testObjectValue(itemType, map[string]cty.Value{"field": cty.StringVal("a")})}),
+	})
+	planWithComputed := testObjectValue(ty, map[string]cty.Value{
+		"string_property": cty.StringVal("a"),
+		"items":           cty.ListVal([]cty.Value{testObjectValue(itemType, map[string]cty.Value{"field": cty.StringVal("a"), "computed_field": cty.StringVal("computedByAPI")})}),
+	})
+	remote := func() map[string]interface{} {
+		return map[string]interface{}{"id": "id", "string_property": "a", "items": []interface{}{map[string]interface{}{"field": "a", "computed_field": "computedByAPI"}}}
+	}
+	payloadFor := func(t *testing.T, plan cty.Value) interface{} {
+		client := &clientOpenAPIStub{responsePayload: remote()}
+		res, err := r.createTerraformResource()
+		assert.NoError(t, err)
+		data := res.Data(&terraform.InstanceState{ID: "id", Attributes: prior, RawConfig: config, RawPlan: plan})
+		assert.NoError(t, r.update(data, client))
+		return client.putPayloadReceived
+	}
+
+	withComputed := payloadFor(t, planWithComputed)
+	withoutComputed := payloadFor(t, config)
+	assert.Equal(t, withoutComputed, withComputed, "the computed attribute must not be treated as ignored")
+}
+
+// TestUpdateWithoutIgnoredAttributesKeepsPayload (FR-007): when the plan equals the configuration for every property, which
+// is always the case when ignore_changes is not used, the payload sent is exactly what the config based payload builder
+// produces, i.e. what the provider sent before INS-45117
+func TestUpdateWithoutIgnoredAttributesKeepsPayload(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	str := cty.StringVal
+	flatProperties := []*SpecSchemaDefinitionProperty{readOnlyIDProperty, ignoreStringProperty, ignoreIntProperty, ignoreOptionalProperty, ignoreListOfObjectsProperty, ignoreListOfStringsProperty}
+	objectProperties := []*SpecSchemaDefinitionProperty{readOnlyIDProperty, ignoreStringProperty, ignoreIntProperty, ignoreObjectProperty}
+	flatType := testImpliedType(t, flatProperties...)
+	objectType := testImpliedType(t, objectProperties...)
+	itemType := flatType.AttributeType("items").ElementType()
+	settingsType := objectType.AttributeType("settings").ElementType()
+
+	fixtures := []struct {
+		name       string
+		properties []*SpecSchemaDefinitionProperty
+		attributes map[string]string // the prior state, the immutable fields check reads it
+		config     cty.Value
+	}{
+		{"only required properties", flatProperties, map[string]string{"id": "id"},
+			testObjectValue(flatType, map[string]cty.Value{"string_property": str("a"), "int_property": cty.NumberIntVal(1)})},
+		{"optional property set", flatProperties, map[string]string{"id": "id"},
+			testObjectValue(flatType, map[string]cty.Value{"string_property": str("a"), "int_property": cty.NumberIntVal(1), "optional_property": str("o")})},
+		{"nested object", objectProperties, map[string]string{"id": "id", "settings.#": "1", "settings.0.field": "f", "settings.0.other": "o"},
+			testObjectValue(objectType, map[string]cty.Value{"string_property": str("a"), "int_property": cty.NumberIntVal(1),
+				"settings": cty.ListVal([]cty.Value{testObjectValue(settingsType, map[string]cty.Value{"field": str("f"), "other": str("o")})})})},
+		{"lists", flatProperties, map[string]string{"id": "id"},
+			testObjectValue(flatType, map[string]cty.Value{"string_property": str("a"), "int_property": cty.NumberIntVal(1),
+				"items": cty.ListVal([]cty.Value{testObjectValue(itemType, map[string]cty.Value{"field": str("f")}), testObjectValue(itemType, map[string]cty.Value{"field": str("g")})}),
+				"tags":  cty.ListVal([]cty.Value{str("x"), str("y")})})},
+	}
+	for _, fixture := range fixtures {
+		fixture := fixture
+		t.Run(fixture.name, func(t *testing.T) {
+			r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, fixture.properties[1:]...)
+			res, err := r.createTerraformResource()
+			assert.NoError(t, err)
+			data := res.Data(&terraform.InstanceState{ID: "id", Attributes: fixture.attributes, RawConfig: fixture.config, RawPlan: fixture.config})
+			expected := r.createPayloadFromTerraformConfig(data) // the builder used before INS-45117
+			client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id"}}
+			assert.NoError(t, r.update(data, client))
+			assert.Equal(t, expected, client.putPayloadReceived)
+			assert.Equal(t, 1, client.putCalls)
+		})
+	}
+}
+
+// TestUpdateIgnoredImmutableAttribute: an immutable attribute that is ignored does not abort the update and is sent with the
+// API value (even when the state is stale), while a non ignored immutable attribute still aborts it
+func TestUpdateIgnoredImmutableAttribute(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, immutableProperty, ignoreIntProperty)
+	immutableName := immutableProperty.Name
+
+	t.Run("ignored immutable attribute whose config differs from the API: no abort, the API value is sent", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", immutableName: "priorValue", "int_property": float64(10)}}
+		attributes := map[string]string{"id": "id", immutableName: "priorValue", "int_property": "10"}
+		config := map[string]interface{}{immutableName: "newValueFromHCL", "int_property": 11}
+		plan := map[string]interface{}{immutableName: "priorValue", "int_property": 11}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", attributes, config, plan, client))
+		payload, ok := client.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected a PUT payload but got %v", client.putPayloadReceived) {
+			return
+		}
+		assert.Equal(t, "priorValue", payload[immutableName])
+		assert.Equal(t, 11, payload["int_property"])
+	})
+	t.Run("ignored immutable attribute with a stale state (-refresh=false): no abort, the current API value is sent", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", immutableName: "consoleValue", "int_property": float64(10)}}
+		attributes := map[string]string{"id": "id", immutableName: "priorValue", "int_property": "10"}
+		config := map[string]interface{}{immutableName: "newValueFromHCL", "int_property": 11}
+		plan := map[string]interface{}{immutableName: "priorValue", "int_property": 11}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", attributes, config, plan, client))
+		payload, ok := client.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected a PUT payload but got %v", client.putPayloadReceived) {
+			return
+		}
+		assert.Equal(t, "consoleValue", payload[immutableName])
+	})
+	t.Run("a non ignored immutable attribute that changes still aborts the update before the PUT", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", immutableName: "oldValue", "int_property": float64(10)}}
+		attributes := map[string]string{"id": "id", immutableName: "newValueFromHCL", "int_property": "11"}
+		config := map[string]interface{}{immutableName: "newValueFromHCL", "int_property": 11}
+		err := applyUpdateWithRaw(t, r, "id", attributes, config, config, client)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "validation for immutable properties failed")
+			assert.Contains(t, err.Error(), immutableName)
+		}
+		assert.Equal(t, 0, client.putCalls, "no PUT must be sent when an immutable attribute changes")
+	})
+}
+
+// TestUpdateErrorsUnrelatedToIgnoredAttributesAreSurfaced (FR-009): errors from the API are returned as they are, also when
+// the update contains ignored attributes
+func TestUpdateErrorsUnrelatedToIgnoredAttributesAreSurfaced(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreIntProperty)
+	attributes := map[string]string{"id": "id", "string_property": "priorValue", "int_property": "10"}
+	config := map[string]interface{}{"string_property": "newValueFromHCL", "int_property": 11}
+	plan := map[string]interface{}{"string_property": "priorValue", "int_property": 11}
+	remote := func() map[string]interface{} {
+		return map[string]interface{}{"id": "id", "string_property": "priorValue", "int_property": float64(10)}
+	}
+
+	t.Run("the error returned by the client is returned unchanged", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: remote(), funcPut: func() (*http.Response, error) {
+			return nil, errors.New("connection reset by peer")
+		}}
+		err := applyUpdateWithRaw(t, r, "id", attributes, config, plan, client)
+		assert.EqualError(t, err, "connection reset by peer")
+	})
+	t.Run("a rejection from the API keeps the status code and the API message", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: remote(), funcPut: func() (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: ioutil.NopCloser(strings.NewReader("node count must be a multiple of 3"))}, nil
+		}}
+		err := applyUpdateWithRaw(t, r, "id", attributes, config, plan, client)
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "400")
+			assert.Contains(t, err.Error(), "node count must be a multiple of 3")
+		}
+	})
+}
+
+// TestUpdateIgnoredAttributesInOrderInsensitiveLists (FR-005, US2/AC2, FR-004): an ignored attribute of an item of an order
+// insensitive list (data_centre[0].tag[0].value, the Kafka case) keeps the API's current list, while a changed sibling of
+// the outer item (node_size) is still sent, even when the API returns the outer items in another order.
+func TestUpdateIgnoredAttributesInOrderInsensitiveLists(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreOuterUnorderedProperty)
+	prior := map[string]string{"id": "id", "string_property": "a"}
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+	item := func(t *testing.T, payload map[string]interface{}, index int) map[string]interface{} {
+		return payload["data_centre"].([]interface{})[index].(map[string]interface{})
+	}
+
+	config := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+		map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "fromHCL"), tag("color", "purpose")}},
+		map[string]interface{}{"name": "dc2", "node_size": "small", "tag": []interface{}{tag("x", "1")}},
+	}}
+	// ignore_changes kept the prior tag value of dc1 in the plan, node_size large is the legitimate change
+	plan := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+		map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "prior"), tag("color", "purpose")}},
+		map[string]interface{}{"name": "dc2", "node_size": "small", "tag": []interface{}{tag("x", "1")}},
+	}}
+
+	t.Run("the changed sibling is sent and the ignored tag list keeps the API value, with the API returning the outer items in another order", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc2", "nodeSize": "small", "tag": []interface{}{tag("x", "1")}},
+			map[string]interface{}{"name": "dc1", "nodeSize": "xlarge", "tag": []interface{}{tag("age", "console"), tag("color", "purpose")}},
+		}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, []interface{}{tag("age", "console"), tag("color", "purpose")}, item(t, payload, 0)["tag"], "the tag list of dc1 comes from the matching remote item")
+		assert.Equal(t, []interface{}{tag("x", "1")}, item(t, payload, 1)["tag"], "dc2 is untouched")
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("only the ignored tag value keeps the API value: the other tag change and node_size are sent (FR-005, FR-004)", func(t *testing.T) {
+		itemConfig := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "fromHCL"), tag("color", "changed")}},
+		}}
+		itemPlan := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "node_size": "large", "tag": []interface{}{tag("age", "prior"), tag("color", "changed")}},
+		}}
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "small", "tag": []interface{}{tag("color", "purpose"), tag("age", "console")}},
+		}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, itemConfig, itemPlan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, "large", item(t, payload, 0)["nodeSize"])
+		assert.Equal(t, []interface{}{tag("age", "console"), tag("color", "changed")}, item(t, payload, 0)["tag"])
+	})
+	t.Run("a reorder alone sends the configured lists untouched", func(t *testing.T) {
+		reordered := map[string]interface{}{"string_property": "a", "data_centre": []interface{}{
+			plan["data_centre"].([]interface{})[1], plan["data_centre"].([]interface{})[0],
+		}}
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "data_centre": []interface{}{
+			map[string]interface{}{"name": "dc1", "nodeSize": "large", "tag": []interface{}{tag("age", "console")}},
+		}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, reordered, plan, client))
+		assert.Equal(t, []interface{}{tag("x", "1")}, item(t, putPayload(t, client), 0)["tag"])
+	})
+}
+
+// TestUpdateIgnoredAttributesMultipleDataCentres covers INS-45117 FR-012 and FR-013 through update().
+func TestUpdateIgnoredAttributesMultipleDataCentres(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreOuterUnorderedProperty)
+	prior := map[string]string{"id": "id", "string_property": "a"}
+	tag := func(key, value string) map[string]interface{} {
+		return map[string]interface{}{"key": key, "value": value}
+	}
+	dc := func(name, nodeSize string, tags ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, tg := range tags {
+			list = append(list, tg)
+		}
+		return map[string]interface{}{"name": name, "node_size": nodeSize, "tag": list}
+	}
+	remoteDC := func(name, nodeSize string, tags ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, tg := range tags {
+			list = append(list, tg)
+		}
+		return map[string]interface{}{"name": name, "nodeSize": nodeSize, "tag": list}
+	}
+	resource := func(items ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, i := range items {
+			list = append(list, i)
+		}
+		return map[string]interface{}{"string_property": "a", "data_centre": list}
+	}
+	remote := func(items ...map[string]interface{}) map[string]interface{} {
+		list := []interface{}{}
+		for _, i := range items {
+			list = append(list, i)
+		}
+		return map[string]interface{}{"id": "id", "string_property": "a", "data_centre": list}
+	}
+	putItems := func(t *testing.T, c *clientOpenAPIStub) []interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload["data_centre"].([]interface{})
+	}
+	asMap := func(i interface{}) map[string]interface{} { return i.(map[string]interface{}) }
+
+	t.Run("dc2 is ignored and drifted, dc1 changes: dc1 sends the new size and dc2 the API size (FR-012)", func(t *testing.T) {
+		config := resource(dc("dc1", "newSize", tag("a", "1")), dc("dc2", "fromHCL", tag("b", "2")))
+		plan := resource(dc("dc1", "oldSize", tag("a", "1")), dc("dc2", "prior", tag("b", "2")))
+		client := &clientOpenAPIStub{responsePayload: remote(remoteDC("dc1", "oldSize", tag("a", "1")), remoteDC("dc2", "console", tag("b", "2")))}
+		plan["data_centre"].([]interface{})[0].(map[string]interface{})["node_size"] = "newSize" // dc1 is not ignored: the plan holds the new value
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		items := putItems(t, client)
+		assert.Equal(t, "newSize", asMap(items[0])["nodeSize"])
+		assert.Equal(t, "console", asMap(items[1])["nodeSize"])
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("both node_size are ignored: each keeps its own API value and a tag change on dc1 is still sent (FR-013)", func(t *testing.T) {
+		config := resource(dc("dc1", "fromHCL1", tag("a", "changed")), dc("dc2", "fromHCL2", tag("b", "2")))
+		plan := resource(dc("dc1", "prior1", tag("a", "changed")), dc("dc2", "prior2", tag("b", "2")))
+		client := &clientOpenAPIStub{responsePayload: remote(remoteDC("dc2", "console2", tag("b", "2")), remoteDC("dc1", "console1", tag("a", "old")))}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		items := putItems(t, client)
+		assert.Equal(t, "console1", asMap(items[0])["nodeSize"])
+		assert.Equal(t, []interface{}{tag("a", "changed")}, asMap(items[0])["tag"])
+		assert.Equal(t, "console2", asMap(items[1])["nodeSize"])
+	})
+	t.Run("dc2 cannot be paired: the API's whole data_centre list is sent (fallback, FR-013)", func(t *testing.T) {
+		config := resource(dc("dc1", "fromHCL1", tag("a", "1")), dc("renamed", "fromHCL2", tag("b", "2")))
+		plan := resource(dc("dc1", "prior1", tag("a", "1")), dc("dc2", "prior2", tag("b", "2")))
+		client := &clientOpenAPIStub{responsePayload: remote(remoteDC("dc1", "console1", tag("a", "1")), remoteDC("dc2", "console2", tag("b", "2")))}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		items := putItems(t, client)
+		assert.Len(t, items, 2)
+		assert.Equal(t, "dc2", asMap(items[1])["name"])
+		assert.Equal(t, "console2", asMap(items[1])["nodeSize"])
+	})
+}
+
+// TestUpdateOmittedAttributeWithDefault covers INS-45117 FR-014: an attribute that has a default value and is removed from
+// the configuration is sent with the planned default, not with the value the API currently holds.
+func TestUpdateOmittedAttributeWithDefault(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreDefaultTierProperty, ignoreOptionalProperty)
+	prior := map[string]string{"id": "id", "string_property": "a", "tier": "premium", "optional_property": "o"}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+
+	t.Run("tier removed from the configuration while the API holds another value: the default is sent, the label change too (FR-014)", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "tier": "gold", "optional_property": "o"}}
+		config := map[string]interface{}{"string_property": "b", "optional_property": "o"}
+		plan := map[string]interface{}{"string_property": "b", "tier": "standard", "optional_property": "o"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, "standard", payload["tier"], "the user's removal is not undone with the API value")
+		assert.Equal(t, "b", payload["string_property"])
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("control: an attribute without a default omitted from the configuration still keeps the API value (FR-011)", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "tier": "premium", "optional_property": "console"}}
+		config := map[string]interface{}{"string_property": "b", "tier": "premium"}
+		plan := map[string]interface{}{"string_property": "b", "tier": "premium", "optional_property": "o"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "console", putPayload(t, client)["optional_property"])
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+}
+
+// TestCreatePayloadFromTerraformConfigDefaultedAttributes covers INS-45117 FR-014: an attribute that has a default value and
+// is null in the configuration is sent with the value the plan shows (the default), at the top level and inside list items.
+// Everything else in the payload is built exactly as before.
+func TestCreatePayloadFromTerraformConfigDefaultedAttributes(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreDefaultTierProperty, ignoreOptionalProperty, ignoreDefaultedItemsProperty)
+	attributes := map[string]string{"id": "id", "string_property": "a"}
+	plan := func(extra map[string]interface{}) map[string]interface{} {
+		result := map[string]interface{}{"string_property": "a"}
+		for k, v := range extra {
+			result[k] = v
+		}
+		return result
+	}
+	payload := func(config, plan map[string]interface{}) map[string]interface{} {
+		return r.createPayloadFromTerraformConfig(newResourceDataWithRaw(t, r, "id", attributes, config, plan))
+	}
+	item := func(name string, level interface{}) map[string]interface{} {
+		result := map[string]interface{}{"name": name}
+		if level != nil {
+			result["level"] = level
+		}
+		return result
+	}
+
+	t.Run("top level attribute with a default, null in the configuration: the default from the plan is sent", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a"}, plan(map[string]interface{}{"tier": "standard"}))
+		assert.Equal(t, "standard", result["tier"])
+	})
+	t.Run("attribute with a default inside the items of a list, null in the configuration: the default from the plan is sent", func(t *testing.T) {
+		config := map[string]interface{}{"string_property": "a", "plans": []interface{}{item("p1", nil), item("p2", "premium")}}
+		result := payload(config, plan(map[string]interface{}{"plans": []interface{}{item("p1", "basic"), item("p2", "premium")}}))
+		plans := result["plans"].([]interface{})
+		assert.Equal(t, "basic", plans[0].(map[string]interface{})["level"])
+		assert.Equal(t, "premium", plans[1].(map[string]interface{})["level"], "a configured value is kept")
+	})
+	t.Run("configured value is kept as written", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a", "tier": "premium"}, plan(map[string]interface{}{"tier": "premium"}))
+		assert.Equal(t, "premium", result["tier"])
+	})
+	t.Run("attribute without a default, null in the configuration: the payload is built as before (zero value)", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a"}, plan(map[string]interface{}{"optional_property": "fromPlan"}))
+		assert.Equal(t, "", result["optional_property"])
+	})
+	t.Run("attribute with a default, null in the configuration and no value in the plan: the payload is built as before", func(t *testing.T) {
+		result := payload(map[string]interface{}{"string_property": "a"}, plan(nil))
+		assert.Equal(t, "", result["tier"])
+	})
+	t.Run("the create payload is not touched: it comes from the state and already carries the default", func(t *testing.T) {
+		data := newResourceDataWithRaw(t, r, "id", map[string]string{"id": "id", "string_property": "a", "tier": "standard"}, map[string]interface{}{"string_property": "a"}, plan(nil))
+		assert.Equal(t, "standard", r.createPayloadFromLocalStateData(data)["tier"])
+	})
+}
+
+// TestUpdateOmittedComputedAttributes covers INS-45117 FR-015 through update(): an attribute computed by the API that is
+// missing from the configuration is sent with the value the API currently holds, never with an empty or zero value.
+func TestUpdateOmittedComputedAttributes(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, omittedTieredStorageProperty, omittedTagManagementProperty)
+	prior := map[string]string{"id": "id", "string_property": "a", "tiered_storage": "true", "tag_management_enabled": "true"}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+	newClient := func(remote map[string]interface{}) *clientOpenAPIStub {
+		remote["id"] = "id"
+		return &clientOpenAPIStub{responsePayload: remote}
+	}
+
+	t.Run("both attributes omitted, the plan holds the prior values: the API values are sent, not false (the DoorDash case)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "tieredStorage": true, "tagManagementEnabled": true})
+		config := map[string]interface{}{"string_property": "b"}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": true, "tag_management_enabled": true}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, true, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+		assert.Equal(t, "b", payload["string_property"], "the changed attribute is still sent")
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("stale state, as with -refresh=false: the value the API holds now is sent (FR-010)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "tieredStorage": true, "tagManagementEnabled": true})
+		config := map[string]interface{}{"string_property": "b"}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": false, "tag_management_enabled": false}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, true, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+	})
+	t.Run("an attribute set explicitly to false in the configuration is sent as configured", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "tieredStorage": true, "tagManagementEnabled": true})
+		config := map[string]interface{}{"string_property": "b", "tiered_storage": false}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": false, "tag_management_enabled": true}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, false, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+	})
+	t.Run("the API returns no value for the attribute: the plan value is sent, not a zero value", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a"})
+		config := map[string]interface{}{"string_property": "b"}
+		plan := map[string]interface{}{"string_property": "b", "tiered_storage": true, "tag_management_enabled": true}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, true, payload["tieredStorage"])
+		assert.Equal(t, true, payload["tagManagementEnabled"])
+	})
+}
+
+// TestUpdateIgnoredAttributesNotHeldByTheAPI covers INS-45117 FR-016 through update(): an ignored attribute that the API does
+// not currently hold is left out of the request, the configured value is never sent.
+func TestUpdateIgnoredAttributesNotHeldByTheAPI(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, ignoreOptionalProperty)
+	prior := map[string]string{"id": "id", "string_property": "a"}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+	newClient := func(remote map[string]interface{}) *clientOpenAPIStub {
+		remote["id"] = "id"
+		return &clientOpenAPIStub{responsePayload: remote}
+	}
+
+	t.Run("the API holds no value (null): the configured value is not sent, the changed attribute is (FR-016)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "optional_property": nil})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b"} // Terraform kept the prior null for the ignored attribute
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.NotContains(t, payload, "optional_property", "neither the configured value nor an empty value is sent")
+		assert.Equal(t, "b", payload["string_property"])
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("the API object has no such key: the configured value is not sent", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a"})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.NotContains(t, putPayload(t, client), "optional_property")
+	})
+	t.Run("the API holds an empty string: it is a value and is sent, not the configured value", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "optional_property": ""})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b", "optional_property": ""}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "", putPayload(t, client)["optional_property"])
+	})
+	t.Run("stale state and the API now holds a value: the API value is sent (FR-010)", func(t *testing.T) {
+		client := newClient(map[string]interface{}{"string_property": "a", "optional_property": "console"})
+		config := map[string]interface{}{"string_property": "b", "optional_property": "foo"}
+		plan := map[string]interface{}{"string_property": "b"}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		assert.Equal(t, "console", putPayload(t, client)["optional_property"])
+	})
+}
+
+// TestUpdateOmittedComputedLists covers INS-45117 FR-017 and the single-item rule of FR-015 through update(): an omitted
+// computed list is sent with the API's current list, or left out when the API holds none, never as []; the computed attribute
+// inside the single item of data_centre (maxItems 1) is sent with the API's value.
+func TestUpdateOmittedComputedLists(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, computedListTwoFactorDeleteProperty, computedListTieredStorageProperty, computedListSingleItemDataCentreProperty)
+	prior := map[string]string{
+		"id": "id", "string_property": "a",
+		"data_centre.#": "1", "data_centre.0.name": "dc1", "data_centre.0.tag_management_enabled": "true", "data_centre.0.aws_settings.#": "0",
+		"two_factor_delete.#": "1", "two_factor_delete.0.confirmation_email": "a@b.c",
+		"tiered_storage.#": "1", "tiered_storage.0.bucket": "b1",
+	}
+	twoFactor := []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c"}}
+	tiered := []interface{}{map[string]interface{}{"bucket": "b1"}}
+	remoteWith := func() map[string]interface{} {
+		return map[string]interface{}{"id": "id", "string_property": "a",
+			"dataCentres":     []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}},
+			"twoFactorDelete": twoFactor, "tieredStorage": tiered}
+	}
+	configOmitting := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{"name": "dc1"}}}
+	planKeepingPrior := map[string]interface{}{"string_property": "b",
+		"data_centre":       []interface{}{map[string]interface{}{"name": "dc1", "tag_management_enabled": true}},
+		"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "a@b.c"}},
+		"tiered_storage":    []interface{}{map[string]interface{}{"bucket": "b1"}}}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+
+	t.Run("lists omitted and held by the API: the API lists and the item attribute are sent, not [] and not false (the DoorDash case)", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: remoteWith()}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configOmitting, planKeepingPrior, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, twoFactor, payload["twoFactorDelete"])
+		assert.Equal(t, tiered, payload["tieredStorage"])
+		item := payload["dataCentres"].([]interface{})[0].(map[string]interface{})
+		assert.Equal(t, true, item["tagManagementEnabled"])
+		assert.Equal(t, "dc1", item["name"])
+		assert.Equal(t, "b", payload["string_property"], "the changed attribute is still sent")
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("the API holds no list (absent, null or empty): the keys are left out, never []", func(t *testing.T) {
+		for name, holds := range map[string]interface{}{"absent": "absent", "null": nil, "empty": []interface{}{}} {
+			remote := remoteWith()
+			if holds == "absent" {
+				delete(remote, "twoFactorDelete")
+				delete(remote, "tieredStorage")
+			} else {
+				remote["twoFactorDelete"], remote["tieredStorage"] = holds, holds
+			}
+			client := &clientOpenAPIStub{responsePayload: remote}
+			assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configOmitting, planKeepingPrior, client), name)
+			payload := putPayload(t, client)
+			assert.NotContains(t, payload, "twoFactorDelete", name)
+			assert.NotContains(t, payload, "tieredStorage", name)
+		}
+	})
+	t.Run("a list written in the configuration is sent as written", func(t *testing.T) {
+		config := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{"name": "dc1"}},
+			"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "new@b.c"}}}
+		plan := map[string]interface{}{"string_property": "b",
+			"data_centre":       []interface{}{map[string]interface{}{"name": "dc1", "tag_management_enabled": true}},
+			"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "new@b.c"}},
+			"tiered_storage":    []interface{}{map[string]interface{}{"bucket": "b1"}}}
+		client := &clientOpenAPIStub{responsePayload: remoteWith()}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, []interface{}{map[string]interface{}{"confirmationEmail": "new@b.c"}}, payload["twoFactorDelete"])
+		assert.Equal(t, tiered, payload["tieredStorage"], "the other omitted list still takes the API list")
+	})
+	t.Run("stale state, as with -refresh=false: the list the API holds now is sent (FR-010)", func(t *testing.T) {
+		plan := map[string]interface{}{"string_property": "b",
+			"data_centre":       []interface{}{map[string]interface{}{"name": "dc1", "tag_management_enabled": false}},
+			"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "old@b.c"}},
+			"tiered_storage":    []interface{}{map[string]interface{}{"bucket": "old"}}}
+		client := &clientOpenAPIStub{responsePayload: remoteWith()}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configOmitting, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, twoFactor, payload["twoFactorDelete"])
+		assert.Equal(t, true, payload["dataCentres"].([]interface{})[0].(map[string]interface{})["tagManagementEnabled"])
+	})
+}
+
+// TestUpdateOmittedComputedListInsideSingleItem covers INS-45117 FR-017 inside the single item of a list with maxItems 1 (the
+// real data_centre of the Kafka cluster): an omitted computed list inside the item (aws_settings) is sent with the API's list
+// when the API item holds it, and left out of the item when it does not, never as [].
+func TestUpdateOmittedComputedListInsideSingleItem(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, computedListSingleItemDataCentreProperty)
+	prior := map[string]string{
+		"id": "id", "string_property": "a",
+		"data_centre.#": "1", "data_centre.0.name": "dc1", "data_centre.0.tag_management_enabled": "true",
+		"data_centre.0.aws_settings.#": "1", "data_centre.0.aws_settings.0.vpc_id": "vpc-1",
+	}
+	awsFromAPI := []interface{}{map[string]interface{}{"vpcId": "vpc-1"}}
+	config := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{"name": "dc1"}}}
+	plan := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{
+		"name": "dc1", "tag_management_enabled": true, "aws_settings": []interface{}{map[string]interface{}{"vpc_id": "vpc-1"}}}}}
+	updateWith := func(t *testing.T, apiItem map[string]interface{}, configToUse, planToUse map[string]interface{}) map[string]interface{} {
+		client := &clientOpenAPIStub{responsePayload: map[string]interface{}{"id": "id", "string_property": "a", "dataCentres": []interface{}{apiItem}}}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configToUse, planToUse, client))
+		payload, ok := client.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", client.putPayloadReceived) {
+			t.FailNow()
+		}
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+		return payload["dataCentres"].([]interface{})[0].(map[string]interface{})
+	}
+
+	t.Run("the API item holds the list: it is sent inside the item, together with the scalar", func(t *testing.T) {
+		item := updateWith(t, map[string]interface{}{"name": "dc1", "tagManagementEnabled": true, "awsSettings": awsFromAPI}, config, plan)
+		assert.Equal(t, awsFromAPI, item["awsSettings"])
+		assert.Equal(t, true, item["tagManagementEnabled"])
+		assert.Equal(t, "dc1", item["name"])
+	})
+	t.Run("the API item holds no list (absent, null or empty): the key is left out of the item, never []", func(t *testing.T) {
+		for name, holds := range map[string]interface{}{"absent": "absent", "null": nil, "empty": []interface{}{}} {
+			apiItem := map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}
+			if holds != "absent" {
+				apiItem["awsSettings"] = holds
+			}
+			item := updateWith(t, apiItem, config, plan)
+			assert.NotContains(t, item, "awsSettings", name)
+			assert.Equal(t, true, item["tagManagementEnabled"], name)
+		}
+	})
+	t.Run("a list written in the configuration inside the item is sent as written", func(t *testing.T) {
+		configWithList := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{
+			"name": "dc1", "aws_settings": []interface{}{map[string]interface{}{"vpc_id": "vpc-9"}}}}}
+		planWithList := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{
+			"name": "dc1", "tag_management_enabled": true, "aws_settings": []interface{}{map[string]interface{}{"vpc_id": "vpc-9"}}}}}
+		item := updateWith(t, map[string]interface{}{"name": "dc1", "tagManagementEnabled": true, "awsSettings": awsFromAPI}, configWithList, planWithList)
+		assert.Equal(t, []interface{}{map[string]interface{}{"vpcId": "vpc-9"}}, item["awsSettings"])
+	})
 }

@@ -452,6 +452,7 @@ func (o *SpecV2Resource) createSchemaDefinitionProperty(propertyName string, pro
 
 		schemaDefinitionProperty.ArrayItemsType = itemsType
 		schemaDefinitionProperty.SpecSchemaDefinition = itemsSchema // only diff than nil if type is object
+		schemaDefinitionProperty.MaxItems = property.MaxItems
 
 		if o.isBoolExtensionEnabled(property.Extensions, extTfIgnoreOrder) || o.isBoolExtensionEnabled(property.Extensions, extIgnoreOrder) {
 			schemaDefinitionProperty.IgnoreItemsOrder = true
