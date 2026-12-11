@@ -64,3 +64,14 @@ Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-remote-unset/`
 4. With `openapi-object.yaml` apply `test_stage_3.tf` (`settings { … }` added with `ignore_changes = [settings]`): the PUT is `{"label":"c"}`, `settings` is not sent.
 Run: `go test ./tests/e2e/ -run IgnoreChangesRemoteUnset -count=1`.
 
+## Lists computed by the API and single-item lists (FR-017, FR-015)
+
+Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-computed-list/`, which copies the real structure of the Kafka cluster (`data_centre` with `maxItems` 1 holding a computed `tag_management_enabled`, and the computed `tiered_storage` and `two_factor_delete` lists).
+
+1. `terraform apply` `test_stage_1.tf` (`label = "a"`, `data_centre { name = "dc1" }`, the computed attributes omitted).
+2. Give the API values for them (the console or the API does it).
+3. Apply `test_stage_2.tf` (the attributes omitted and named in `ignore_changes`). Expected PUT: the API's `tieredStorage` and `twoFactorDelete` lists, and `"tagManagementEnabled": true` inside the data centre; never `[]`, never `false`, and an empty plan afterwards.
+4. Apply `test_stage_3.tf` (the same, without `ignore_changes`): the same request.
+5. Repeat with the API holding no list for `tieredStorage` and `twoFactorDelete`: the keys are not in the request.
+Run: `go test ./tests/e2e/ -run IgnoreChangesOmittedComputedList -count=1`.
+

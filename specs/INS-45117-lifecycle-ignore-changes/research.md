@@ -142,3 +142,10 @@ Not verified: the full existing e2e suite on Terraform 0.13.6 (only the `ignore_
 - **Implementation note**: the provider does not keep `maxItems` for a property today (`openapi/openapi_spec_resource_schema_definition_property.go` only sets `MaxItems = 1` on the Terraform schema of object types), so the analyser must read `maxItems` from the OpenAPI property and store it, then `findOmittedComputedAttributes` and the payload overlay can walk into such lists. The `7471de73` tests must keep passing (their lists have no `maxItems`).
 - **Alternatives considered**: pair the items of every list by position when the lengths match (risks the item mix-up of `7471de73`); keep list items excluded (leaves `tagManagementEnabled` of the DoorDash case open).
 
+## Implementation of FR-017 and the single-item rule (2026-12-11)
+
+- `createSchemaDefinitionProperty` keeps `maxItems` (`SpecSchemaDefinitionProperty.MaxItems`, `holdsAtMostOneItem()`); `findOmittedComputedInObject` reports an omitted computed list as a whole (nil plan value) and walks into the single item of a list with `maxItems` 1; the list case of `overlayRemoteValue` (mode of `overlayRemoteValuesKeepingPlan`) writes the API's list when it is not empty and otherwise deletes the key, and never writes a plan value for a list. `update()` needed no change: it already calls the overlay for the omitted computed attributes.
+- Tests were first red with the symptoms of the probe: `[]` for `tieredStorage` and `twoFactorDelete`, `false` for `tagManagementEnabled`.
+- Checks: unit and e2e suites pass (41 e2e tests), including the two `7471de73` tests; the `openapi` unit tests compile and pass on Go 1.17.13 after moving the build settings test (needs `debug.BuildInfo.Settings`, Go 1.18) to `engine_version_settings_test.go` behind a `go1.18` build tag; gofmt, go vet and golint clean, gosec at the baseline; `TestAcc_IgnoreChanges*` on Terraform 0.13.6: 19 of 19 pass (the amd64 build under Rosetta, SHA-256 checked), including the new test.
+- Not verified: a real CMAPI (what it does with `[]` and with a missing `twoFactorDelete`), and the scalar case where the API holds null (T103).
+
