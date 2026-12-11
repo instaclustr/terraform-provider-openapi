@@ -8,18 +8,16 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestEngineVersionLogLineDoesNotLeakBuildSettings(t *testing.T) {
+// TestEngineVersionLogLineDoesNotLeakBuildInformation: the line carries only the version, nothing else of the build information
+// (the build settings, which hold the linker flags, are covered by engine_version_settings_test.go on Go 1.18 and later)
+func TestEngineVersionLogLineDoesNotLeakBuildInformation(t *testing.T) {
 	info := &debug.BuildInfo{
 		Main: debug.Module{Path: "example.com/wrapper", Version: "(devel)"},
 		Deps: []*debug.Module{{Path: engineModulePath, Version: "v3.0.0", Sum: "h1:secretsum"}},
-		Settings: []debug.BuildSetting{
-			{Key: "-ldflags", Value: "-X main.apiKey=SECRET_TOKEN_VALUE"},
-			{Key: "vcs.revision", Value: "deadbeefdeadbeef"},
-		},
 	}
 	line := engineVersionLogLine(info, true)
 	assert.Equal(t, "OpenAPI provider engine: version=v3.0.0", line)
-	for _, forbidden := range []string{"SECRET_TOKEN_VALUE", "deadbeefdeadbeef", "secretsum", "example.com/wrapper"} {
+	for _, forbidden := range []string{"secretsum", "example.com/wrapper"} {
 		assert.NotContains(t, line, forbidden)
 	}
 }

@@ -3203,3 +3203,90 @@ func TestUpdateIgnoredAttributesNotHeldByTheAPI(t *testing.T) {
 		assert.Equal(t, "console", putPayload(t, client)["optional_property"])
 	})
 }
+
+// TestUpdateOmittedComputedLists covers INS-45117 FR-017 and the single-item rule of FR-015 through update(): an omitted
+// computed list is sent with the API's current list, or left out when the API holds none, never as []; the computed attribute
+// inside the single item of data_centre (maxItems 1) is sent with the API's value.
+func TestUpdateOmittedComputedLists(t *testing.T) {
+	readOnlyIDProperty := newStringSchemaDefinitionProperty("id", "", false, true, false, false, false, false, true, false, "id")
+	r, _ := testCreateResourceFactoryWithID(t, readOnlyIDProperty, ignoreStringProperty, computedListTwoFactorDeleteProperty, computedListTieredStorageProperty, computedListSingleItemDataCentreProperty)
+	prior := map[string]string{
+		"id": "id", "string_property": "a",
+		"data_centre.#": "1", "data_centre.0.name": "dc1", "data_centre.0.tag_management_enabled": "true", "data_centre.0.aws_settings.#": "0",
+		"two_factor_delete.#": "1", "two_factor_delete.0.confirmation_email": "a@b.c",
+		"tiered_storage.#": "1", "tiered_storage.0.bucket": "b1",
+	}
+	twoFactor := []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c"}}
+	tiered := []interface{}{map[string]interface{}{"bucket": "b1"}}
+	remoteWith := func() map[string]interface{} {
+		return map[string]interface{}{"id": "id", "string_property": "a",
+			"dataCentres":     []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}},
+			"twoFactorDelete": twoFactor, "tieredStorage": tiered}
+	}
+	configOmitting := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{"name": "dc1"}}}
+	planKeepingPrior := map[string]interface{}{"string_property": "b",
+		"data_centre":       []interface{}{map[string]interface{}{"name": "dc1", "tag_management_enabled": true}},
+		"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "a@b.c"}},
+		"tiered_storage":    []interface{}{map[string]interface{}{"bucket": "b1"}}}
+	putPayload := func(t *testing.T, c *clientOpenAPIStub) map[string]interface{} {
+		payload, ok := c.putPayloadReceived.(map[string]interface{})
+		if !assert.True(t, ok, "expected the PUT payload to be a map but got %v", c.putPayloadReceived) {
+			t.FailNow()
+		}
+		return payload
+	}
+
+	t.Run("lists omitted and held by the API: the API lists and the item attribute are sent, not [] and not false (the DoorDash case)", func(t *testing.T) {
+		client := &clientOpenAPIStub{responsePayload: remoteWith()}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configOmitting, planKeepingPrior, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, twoFactor, payload["twoFactorDelete"])
+		assert.Equal(t, tiered, payload["tieredStorage"])
+		item := payload["dataCentres"].([]interface{})[0].(map[string]interface{})
+		assert.Equal(t, true, item["tagManagementEnabled"])
+		assert.Equal(t, "dc1", item["name"])
+		assert.Equal(t, "b", payload["string_property"], "the changed attribute is still sent")
+		assert.Equal(t, 1, client.getCalls)
+		assert.Equal(t, 1, client.putCalls)
+	})
+	t.Run("the API holds no list (absent, null or empty): the keys are left out, never []", func(t *testing.T) {
+		for name, holds := range map[string]interface{}{"absent": "absent", "null": nil, "empty": []interface{}{}} {
+			remote := remoteWith()
+			if holds == "absent" {
+				delete(remote, "twoFactorDelete")
+				delete(remote, "tieredStorage")
+			} else {
+				remote["twoFactorDelete"], remote["tieredStorage"] = holds, holds
+			}
+			client := &clientOpenAPIStub{responsePayload: remote}
+			assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configOmitting, planKeepingPrior, client), name)
+			payload := putPayload(t, client)
+			assert.NotContains(t, payload, "twoFactorDelete", name)
+			assert.NotContains(t, payload, "tieredStorage", name)
+		}
+	})
+	t.Run("a list written in the configuration is sent as written", func(t *testing.T) {
+		config := map[string]interface{}{"string_property": "b", "data_centre": []interface{}{map[string]interface{}{"name": "dc1"}},
+			"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "new@b.c"}}}
+		plan := map[string]interface{}{"string_property": "b",
+			"data_centre":       []interface{}{map[string]interface{}{"name": "dc1", "tag_management_enabled": true}},
+			"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "new@b.c"}},
+			"tiered_storage":    []interface{}{map[string]interface{}{"bucket": "b1"}}}
+		client := &clientOpenAPIStub{responsePayload: remoteWith()}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, config, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, []interface{}{map[string]interface{}{"confirmationEmail": "new@b.c"}}, payload["twoFactorDelete"])
+		assert.Equal(t, tiered, payload["tieredStorage"], "the other omitted list still takes the API list")
+	})
+	t.Run("stale state, as with -refresh=false: the list the API holds now is sent (FR-010)", func(t *testing.T) {
+		plan := map[string]interface{}{"string_property": "b",
+			"data_centre":       []interface{}{map[string]interface{}{"name": "dc1", "tag_management_enabled": false}},
+			"two_factor_delete": []interface{}{map[string]interface{}{"confirmation_email": "old@b.c"}},
+			"tiered_storage":    []interface{}{map[string]interface{}{"bucket": "old"}}}
+		client := &clientOpenAPIStub{responsePayload: remoteWith()}
+		assert.NoError(t, applyUpdateWithRaw(t, r, "id", prior, configOmitting, plan, client))
+		payload := putPayload(t, client)
+		assert.Equal(t, twoFactor, payload["twoFactorDelete"])
+		assert.Equal(t, true, payload["dataCentres"].([]interface{})[0].(map[string]interface{})["tagManagementEnabled"])
+	})
+}

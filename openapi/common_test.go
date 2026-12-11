@@ -2359,3 +2359,219 @@ func TestFindIgnoredAttributePathsRemoteUnset(t *testing.T) {
 		})
 	}
 }
+
+// computed lists shaped like the real CMAPI spec (twoFactorDelete, tieredStorage, data_centre with a computed
+// tagManagementEnabled) used by the INS-45117 FR-017 tests
+func newComputedListProperty(name, preferredName string, schema *SpecSchemaDefinition, maxItems int64) *SpecSchemaDefinitionProperty {
+	p := newListSchemaDefinitionProperty(name, preferredName, false, false, false, true, false, false, false, false, nil, TypeObject, schema)
+	if maxItems > 0 {
+		p.MaxItems = &maxItems
+	}
+	return p
+}
+
+var computedListEmailSchema = &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("confirmationEmail", "", false, false, nil),
+}}
+var computedListTwoFactorDeleteProperty = newComputedListProperty("twoFactorDelete", "", computedListEmailSchema, 1)
+var computedListTieredStorageProperty = newComputedListProperty("tieredStorage", "", &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("bucket", "", false, false, nil),
+}}, 1)
+var computedListDataCentreSchema = &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("name", "", false, false, nil),
+	newBoolSchemaDefinitionProperty("tagManagementEnabled", "", false, false, true, false, false, false, false, false, nil),
+	newComputedListProperty("awsSettings", "", &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+		newStringSchemaDefinitionPropertyWithDefaults("vpcId", "", false, false, nil),
+	}}, 1),
+}}
+var computedListSingleItemDataCentreProperty = func() *SpecSchemaDefinitionProperty {
+	p := newListSchemaDefinitionProperty("dataCentres", "data_centre", false, false, false, false, false, false, false, false, nil, TypeObject, computedListDataCentreSchema)
+	one := int64(1)
+	p.MaxItems = &one
+	return p
+}()
+var computedListSeveralItemsProperty = newListSchemaDefinitionProperty("nodes", "", false, false, false, false, false, false, false, false, nil, TypeObject, computedListDataCentreSchema)
+var computedListNotComputedProperty = newListSchemaDefinitionProperty("plainList", "", false, false, false, false, false, false, false, false, nil, TypeObject, computedListEmailSchema)
+var computedListUnorderedProperty = func() *SpecSchemaDefinitionProperty {
+	p := newComputedListProperty("unorderedList", "", computedListEmailSchema, 1)
+	p.IgnoreItemsOrder = true
+	return p
+}()
+var computedListInsideObjectProperty = newObjectSchemaDefinitionPropertyWithDefaults("settings", "", false, false, false, nil, &SpecSchemaDefinition{Properties: SpecSchemaDefinitionProperties{
+	newStringSchemaDefinitionPropertyWithDefaults("field", "", false, false, nil),
+	newComputedListProperty("extras", "", computedListEmailSchema, 1),
+}})
+
+// TestFindOmittedComputedLists covers INS-45117 FR-017 and the single-item rule of FR-015: a list computed by the API that is
+// omitted from the configuration is reported as a whole (nil plan value, the plan value of a list is in Terraform names and
+// is never sent), and the computed attributes inside the single item of a list with maxItems 1 are reported with the index.
+func TestFindOmittedComputedLists(t *testing.T) {
+	properties := []*SpecSchemaDefinitionProperty{ignoreStringProperty, computedListTwoFactorDeleteProperty, computedListTieredStorageProperty,
+		computedListSingleItemDataCentreProperty, computedListSeveralItemsProperty, computedListNotComputedProperty, computedListUnorderedProperty, computedListInsideObjectProperty}
+	ty := testImpliedType(t, properties...)
+	resourceSchema := newTestSchema(properties...).getSchemaDefinition()
+	str := cty.StringVal
+	emailType := ty.AttributeType("two_factor_delete").ElementType()
+	email := cty.ListVal([]cty.Value{testObjectValue(emailType, map[string]cty.Value{"confirmation_email": str("a@b.c")})})
+	noEmail := cty.ListValEmpty(emailType)
+	dcType := ty.AttributeType("data_centre").ElementType()
+	awsType := dcType.AttributeType("aws_settings").ElementType()
+	aws := cty.ListVal([]cty.Value{testObjectValue(awsType, map[string]cty.Value{"vpc_id": str("vpc-1")})})
+	noAws := cty.ListValEmpty(awsType)
+	dc := func(tagManagement, awsSettings cty.Value) cty.Value {
+		values := map[string]cty.Value{"name": str("dc1"), "aws_settings": awsSettings}
+		if tagManagement != cty.NilVal {
+			values["tag_management_enabled"] = tagManagement
+		}
+		return cty.ListVal([]cty.Value{testObjectValue(dcType, values)})
+	}
+	nodesType := ty.AttributeType("nodes").ElementType()
+	nodesAwsType := nodesType.AttributeType("aws_settings").ElementType()
+	nodes := func(tagManagement cty.Value) cty.Value {
+		return cty.ListVal([]cty.Value{testObjectValue(nodesType, map[string]cty.Value{"name": str("n1"), "tag_management_enabled": tagManagement, "aws_settings": cty.ListValEmpty(nodesAwsType)})})
+	}
+	nullBool := cty.NullVal(cty.Bool)
+	unorderedType := ty.AttributeType("unordered_list").ElementType()
+	settingsType := ty.AttributeType("settings").ElementType()
+	extrasType := settingsType.AttributeType("extras").ElementType()
+	settings := func(extras cty.Value) cty.Value {
+		return cty.ListVal([]cty.Value{testObjectValue(settingsType, map[string]cty.Value{"field": str("f"), "extras": extras})})
+	}
+	// every computed list of the resource is written in the configuration unless a case overrides it, so each case isolates one list
+	tieredType := ty.AttributeType("tiered_storage").ElementType()
+	tiered := cty.ListVal([]cty.Value{testObjectValue(tieredType, map[string]cty.Value{"bucket": str("b1")})})
+	unordered := cty.ListVal([]cty.Value{testObjectValue(unorderedType, map[string]cty.Value{"confirmation_email": str("u@b.c")})})
+	base := func(extra map[string]cty.Value) map[string]cty.Value {
+		values := map[string]cty.Value{"string_property": str("a"), "two_factor_delete": email, "tiered_storage": tiered, "unordered_list": unordered}
+		for k, v := range extra {
+			values[k] = v
+		}
+		return values
+	}
+
+	testCases := []struct {
+		name     string
+		config   map[string]cty.Value
+		plan     map[string]cty.Value
+		expected []ignoredAttribute
+	}{
+		{
+			name:     "computed list omitted (empty), the plan holds the prior list: reported as a whole, with no plan value",
+			config:   base(map[string]cty.Value{"two_factor_delete": noEmail}),
+			plan:     base(map[string]cty.Value{"two_factor_delete": email}),
+			expected: []ignoredAttribute{{Path: []string{"two_factor_delete"}, PlanValue: nil}},
+		},
+		{
+			name:     "computed list omitted (null in the configuration): reported as a whole",
+			config:   base(map[string]cty.Value{"two_factor_delete": cty.NullVal(cty.List(emailType))}),
+			plan:     base(map[string]cty.Value{"two_factor_delete": email}),
+			expected: []ignoredAttribute{{Path: []string{"two_factor_delete"}, PlanValue: nil}},
+		},
+		{
+			name:     "computed list omitted and empty in the plan too: still reported, the request must not carry []",
+			config:   base(map[string]cty.Value{"two_factor_delete": noEmail}),
+			plan:     base(map[string]cty.Value{"two_factor_delete": noEmail}),
+			expected: []ignoredAttribute{{Path: []string{"two_factor_delete"}, PlanValue: nil}},
+		},
+		{
+			name:     "computed list written in the configuration: nothing to report",
+			config:   base(map[string]cty.Value{"two_factor_delete": email}),
+			plan:     base(map[string]cty.Value{"two_factor_delete": email}),
+			expected: nil,
+		},
+		{
+			name:     "list that is not computed is not reported",
+			config:   base(map[string]cty.Value{"plain_list": cty.ListValEmpty(ty.AttributeType("plain_list").ElementType())}),
+			plan:     base(map[string]cty.Value{"plain_list": cty.ListValEmpty(ty.AttributeType("plain_list").ElementType())}),
+			expected: nil,
+		},
+		{
+			name:   "single item of a list with maxItems 1: the omitted computed attribute and the omitted computed list inside it are reported with the index",
+			config: base(map[string]cty.Value{"data_centre": dc(cty.NilVal, noAws)}),
+			plan:   base(map[string]cty.Value{"data_centre": dc(cty.True, aws)}),
+			expected: []ignoredAttribute{
+				{Path: []string{"data_centre", "0", "tag_management_enabled"}, PlanValue: true},
+				{Path: []string{"data_centre", "0", "aws_settings"}, PlanValue: nil},
+			},
+		},
+		{
+			name:     "single item of a list with maxItems 1: the attribute written in the configuration is not reported",
+			config:   base(map[string]cty.Value{"data_centre": dc(cty.False, aws)}),
+			plan:     base(map[string]cty.Value{"data_centre": dc(cty.False, aws)}),
+			expected: nil,
+		},
+		{
+			name:     "items of a list that can hold several items are not reported (commit 7471de73)",
+			config:   base(map[string]cty.Value{"nodes": nodes(nullBool)}),
+			plan:     base(map[string]cty.Value{"nodes": nodes(cty.True)}),
+			expected: nil,
+		},
+		{
+			name:     "computed list flagged to ignore the items order, omitted: reported as a whole (its items are never paired)",
+			config:   base(map[string]cty.Value{"unordered_list": cty.ListValEmpty(unorderedType)}),
+			plan:     base(map[string]cty.Value{"unordered_list": cty.ListValEmpty(unorderedType)}),
+			expected: []ignoredAttribute{{Path: []string{"unordered_list"}, PlanValue: nil}},
+		},
+		{
+			name:     "computed list inside a nested object: reported as a whole with the object index",
+			config:   base(map[string]cty.Value{"settings": settings(cty.ListValEmpty(extrasType))}),
+			plan:     base(map[string]cty.Value{"settings": settings(cty.ListVal([]cty.Value{testObjectValue(extrasType, map[string]cty.Value{"confirmation_email": str("a@b.c")})}))}),
+			expected: []ignoredAttribute{{Path: []string{"settings", "0", "extras"}, PlanValue: nil}},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.ElementsMatch(t, tc.expected, findOmittedComputedAttributes(testObjectValue(ty, tc.config), testObjectValue(ty, tc.plan), resourceSchema))
+		})
+	}
+}
+
+// TestOverlayOmittedComputedLists covers INS-45117 FR-017 in the overlay: an omitted computed list takes the API's list, or is
+// left out when the API holds none; the plan value of a list (Terraform attribute names) is never written to the request.
+func TestOverlayOmittedComputedLists(t *testing.T) {
+	resourceSchema := newTestSchema(ignoreStringProperty, computedListTwoFactorDeleteProperty, computedListTieredStorageProperty, computedListSingleItemDataCentreProperty).getSchemaDefinition()
+	remoteTwoFactor := []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c"}}
+	terraformNamedPlan := []interface{}{map[string]interface{}{"confirmation_email": "a@b.c"}}
+
+	t.Run("the remote object holds the list: it replaces the empty list of the payload", func(t *testing.T) {
+		payload := map[string]interface{}{"string_property": "b", "twoFactorDelete": []interface{}{}}
+		overlayRemoteValuesKeepingPlan(payload, map[string]interface{}{"twoFactorDelete": remoteTwoFactor}, resourceSchema, []ignoredAttribute{{Path: []string{"two_factor_delete"}}})
+		assert.Equal(t, remoteTwoFactor, payload["twoFactorDelete"])
+		assert.Equal(t, "b", payload["string_property"])
+	})
+	t.Run("the API holds no list (absent, null or empty): the key is left out, never []", func(t *testing.T) {
+		for name, remote := range map[string]map[string]interface{}{
+			"absent": {},
+			"null":   {"twoFactorDelete": nil},
+			"empty":  {"twoFactorDelete": []interface{}{}},
+		} {
+			payload := map[string]interface{}{"string_property": "b", "twoFactorDelete": []interface{}{}}
+			overlayRemoteValuesKeepingPlan(payload, remote, resourceSchema, []ignoredAttribute{{Path: []string{"two_factor_delete"}}})
+			assert.NotContains(t, payload, "twoFactorDelete", name)
+			assert.Equal(t, "b", payload["string_property"], name)
+		}
+	})
+	t.Run("a plan value in Terraform attribute names is never written to the request", func(t *testing.T) {
+		payload := map[string]interface{}{"twoFactorDelete": []interface{}{}}
+		overlayRemoteValuesKeepingPlan(payload, map[string]interface{}{}, resourceSchema, []ignoredAttribute{{Path: []string{"two_factor_delete"}, PlanValue: terraformNamedPlan}})
+		assert.NotContains(t, payload, "twoFactorDelete")
+	})
+	t.Run("inside the single item of a list with maxItems 1: the API item gives the value, and the key is left out of the item when the API item holds a list of none", func(t *testing.T) {
+		payload := map[string]interface{}{"dataCentres": []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": false, "awsSettings": []interface{}{}}}}
+		remote := map[string]interface{}{"dataCentres": []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}}}
+		overlayRemoteValuesKeepingPlan(payload, remote, resourceSchema, []ignoredAttribute{
+			{Path: []string{"data_centre", "0", "tag_management_enabled"}, PlanValue: true},
+			{Path: []string{"data_centre", "0", "aws_settings"}},
+		})
+		item := payload["dataCentres"].([]interface{})[0].(map[string]interface{})
+		assert.Equal(t, true, item["tagManagementEnabled"])
+		assert.NotContains(t, item, "awsSettings")
+		assert.Equal(t, "dc1", item["name"])
+	})
+	t.Run("the other lists of the payload are not touched", func(t *testing.T) {
+		tiered := []interface{}{map[string]interface{}{"bucket": "configured"}}
+		payload := map[string]interface{}{"twoFactorDelete": []interface{}{}, "tieredStorage": tiered}
+		overlayRemoteValuesKeepingPlan(payload, map[string]interface{}{"twoFactorDelete": remoteTwoFactor}, resourceSchema, []ignoredAttribute{{Path: []string{"two_factor_delete"}}})
+		assert.Equal(t, tiered, payload["tieredStorage"])
+	})
+}

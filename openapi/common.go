@@ -716,9 +716,15 @@ func overlayRemoteValue(payload map[string]interface{}, remote map[string]interf
 	rest := path[1:]
 	if len(rest) == 0 {
 		remoteValue, held := remote[property.Name]
+		omittedComputedList := keepPlanWhenUnset && property.Type == TypeList
 		switch {
-		case held && remoteValue != nil:
+		case held && remoteValue != nil && !(omittedComputedList && isEmptyRemoteList(remoteValue)):
 			payload[property.Name] = remoteValue
+		case omittedComputedList:
+			// a list computed by the API that is omitted from the configuration: the API holds no list, so the key is left out
+			// of the request and never sent as an empty list; the plan value of a list is in Terraform attribute names and is
+			// never written to the request (FR-017)
+			delete(payload, property.Name)
 		case planValue != nil && (keepPlanWhenUnset || remote == nil || property.Sensitive || property.WriteOnly):
 			// what is known about the attribute is the plan value (the prior state): the API never returns the property, or
 			// nothing is known about the object that should contain it, or the plan value must not be replaced by a zero value
@@ -871,16 +877,30 @@ func applyPlanDefaults(configObject map[string]interface{}, config, plan cty.Val
 
 // findOmittedComputedAttributes reports the attributes computed by the API (optional computed, for instance marked with
 // x-terraform-computed, and without a default value) that are missing from the configuration while the plan holds a known,
-// non-null value for them (FR-015). Terraform plans the prior value of such an attribute whether or not it is named in
-// ignore_changes, and the payload built from the raw configuration would send the zero value of its type (false, 0 or an empty
-// string) for it, which CMAPI rejects, so the update sends the value the API currently holds instead (see overlayRemoteValues).
-// The paths use Terraform attribute names and the index of the single item Terraform uses to represent a nested object, like
-// findIgnoredAttributePaths. The walk covers the top level and nested objects. It deliberately does not walk the items of lists:
-// the items of a list can be added, removed or moved, so a remote item cannot be paired with a configured one reliably, and
-// taking the value of another item is the bug fixed by commit 7471de73 (nested computed properties within array objects
-// defaulting to unexpected values on move).
+// non-null value for them (FR-015), and the lists computed by the API that are omitted from the configuration (FR-017).
+// Terraform plans the prior value of such an attribute whether or not it is named in ignore_changes, and the payload built
+// from the raw configuration would send the zero value of its type for it (false, 0, an empty string or an empty list), which
+// CMAPI rejects, so the update sends the value the API currently holds instead (see overlayRemoteValuesKeepingPlan).
+// The paths use Terraform attribute names and the index of the single item Terraform uses to represent a nested object or the
+// single item of a list that holds at most one item (maxItems 1), like findIgnoredAttributePaths. An omitted list is reported
+// as a whole, with no plan value (the plan value of a list is in Terraform attribute names and is never sent). The walk covers
+// the top level, nested objects and the single item of lists with maxItems 1. It deliberately does not walk the items of lists
+// that can hold several items: those items can be added, removed or moved, so a remote item cannot be paired with a configured
+// one reliably, and taking the value of another item is the bug fixed by commit 7471de73 (nested computed properties within
+// array objects defaulting to unexpected values on move).
 func findOmittedComputedAttributes(config, plan cty.Value, resourceSchema *SpecSchemaDefinition) []ignoredAttribute {
 	return findOmittedComputedInObject(nil, config, plan, resourceSchema)
+}
+
+// isNullOrEmptyList returns true for a known list value that is null or has no items (what an omitted list is in the configuration)
+func isNullOrEmptyList(value cty.Value) bool {
+	if !value.IsKnown() {
+		return false
+	}
+	if value.IsNull() {
+		return true
+	}
+	return value.Type().IsListType() && value.LengthInt() == 0
 }
 
 func findOmittedComputedInObject(path []string, config, plan cty.Value, resourceSchema *SpecSchemaDefinition) []ignoredAttribute {
@@ -903,7 +923,10 @@ func findOmittedComputedInObject(path []string, config, plan cty.Value, resource
 			if property.IsOptionalComputed() && configValue.IsNull() && planValue.IsKnown() && !planValue.IsNull() {
 				omitted = append(omitted, ignoredAttribute{Path: propertyPath, PlanValue: getTerraformConfigObject(planValue)})
 			}
-		case property.SpecSchemaDefinition != nil && property.shouldUseLegacyTerraformSDKBlockApproachForComplexObjects():
+		case property.Type == TypeList && property.IsOptionalComputed() && isNullOrEmptyList(configValue):
+			// a list computed by the API that is omitted from the configuration: reported as a whole (FR-017)
+			omitted = append(omitted, ignoredAttribute{Path: propertyPath})
+		case property.SpecSchemaDefinition != nil && (property.shouldUseLegacyTerraformSDKBlockApproachForComplexObjects() || property.holdsAtMostOneItem()):
 			configItems, planItems := listItems(configValue), listItems(planValue)
 			if len(configItems) != 1 || len(planItems) != 1 {
 				continue
@@ -912,4 +935,10 @@ func findOmittedComputedInObject(path []string, config, plan cty.Value, resource
 		}
 	}
 	return omitted
+}
+
+// isEmptyRemoteList returns true for an empty list in the object returned by the API
+func isEmptyRemoteList(value interface{}) bool {
+	list, ok := value.([]interface{})
+	return ok && len(list) == 0
 }

@@ -1138,9 +1138,23 @@ Before, an omitted `tieredStorage` that was `true` on the cluster was sent as `f
 |---|---|---|
 | `tieredStorage` and `tagManagementEnabled` omitted, cluster has both `true` | `{"label":"b","tieredStorage":false,"tagManagementEnabled":false}` | `{"label":"b","tieredStorage":true,"tagManagementEnabled":true}` |
 
-A value set in the configuration is sent as written. The rule covers attributes at the top level of the resource and inside nested
-objects; computed attributes inside the items of a list keep their previous behavior, as the items of a list can be added, removed
-or moved and cannot be paired with the API's items reliably.
+A value set in the configuration is sent as written. The rule covers attributes at the top level of the resource, inside nested
+objects and inside the single item of a list that can hold only one item (`maxItems: 1` in the OpenAPI document), such as
+`tag_management_enabled` inside `data_centre` of a Kafka cluster. Computed attributes inside the items of a list that can hold
+several items keep their previous behavior, as those items can be added, removed or moved and cannot be paired with the API's
+items reliably.
+
+Lists computed by the API: a list marked `x-terraform-computed` that is omitted from the configuration (for example
+`tiered_storage`, `two_factor_delete` or `client_telemetry` of a Kafka cluster) is no longer sent as an empty list. The update
+sends the list the API currently holds, read just before the update, or leaves the key out of the request when the API holds no
+list. As above, this applies to every update, with or without `ignore_changes`, because Terraform plans the same prior list in
+both cases and the provider does not receive the `ignore_changes` list. A list written in the configuration is sent as written.
+
+| Update request body | Before | Now |
+|---|---|---|
+| `tiered_storage` and `two_factor_delete` omitted, the API holds both | `{"label":"b","tieredStorage":[],"twoFactorDelete":[]}` | `{"label":"b","tieredStorage":[{...}],"twoFactorDelete":[{...}]}` with the lists the API holds |
+| the same lists omitted, the API holds none | `{"label":"b","tieredStorage":[],"twoFactorDelete":[]}` | `{"label":"b"}` |
+| `data_centre[0].tag_management_enabled` omitted, the API holds `true` | `{"dataCentres":[{"name":"dc1","tagManagementEnabled":false}]}` | `{"dataCentres":[{"name":"dc1","tagManagementEnabled":true}]}` |
 
 Attributes that the API does not hold: when an attribute listed in `ignore_changes` has no value in the API (for example it was
 never set, and it is now added to the configuration with `ignore_changes` on it), the update leaves it out of the request. The

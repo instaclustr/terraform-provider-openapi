@@ -837,3 +837,76 @@ func TestAcc_IgnoreChangesRemoteUnset(t *testing.T) {
 		})
 	}
 }
+
+// TestAcc_IgnoreChangesOmittedComputedList covers INS-45117 FR-017 and the single-item rule of FR-015 (the DoorDash case with the
+// real structure of the Kafka cluster): the computed lists tiered_storage and two_factor_delete and the computed
+// data_centre[0].tag_management_enabled are omitted from the configuration, with and without ignore_changes. The update sends
+// the API's current values, never [] and never false; when the API holds no list the keys are left out.
+func TestAcc_IgnoreChangesOmittedComputedList(t *testing.T) {
+	dir := "data/gray_box_test_data/ignore-changes-computed-list/"
+	apiLists := func(api *ignoreChangesAPI, holdLists bool) {
+		api.changeOutsideTerraform("dataCentres", []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}})
+		if holdLists {
+			api.changeOutsideTerraform("tieredStorage", []interface{}{map[string]interface{}{"bucket": "b1"}})
+			api.changeOutsideTerraform("twoFactorDelete", []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c", "confirmationPhoneNumber": "123"}})
+		} else {
+			api.changeOutsideTerraform("tieredStorage", nil)
+			api.changeOutsideTerraform("twoFactorDelete", nil)
+		}
+	}
+	dataCentre := []interface{}{map[string]interface{}{"name": "dc1", "tagManagementEnabled": true}}
+	testCases := []struct {
+		name      string
+		holdLists bool
+		expected  func(label string) map[string]interface{}
+	}{
+		{
+			name:      "the API holds both lists",
+			holdLists: true,
+			expected: func(label string) map[string]interface{} {
+				return map[string]interface{}{"label": label, "dataCentres": dataCentre,
+					"tieredStorage":   []interface{}{map[string]interface{}{"bucket": "b1"}},
+					"twoFactorDelete": []interface{}{map[string]interface{}{"confirmationEmail": "a@b.c", "confirmationPhoneNumber": "123"}}}
+			},
+		},
+		{
+			name:      "the API holds no list: the keys are left out",
+			holdLists: false,
+			expected: func(label string) map[string]interface{} {
+				return map[string]interface{}{"label": label, "dataCentres": dataCentre}
+			},
+		},
+	}
+	for _, tc := range testCases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			api, provider, swaggerURL := newIgnoreChangesTestProviderWithSwagger(t, dir+"openapi.yaml")
+			resource.Test(t, resource.TestCase{
+				IsUnitTest:                true,
+				ProviderFactories:         testAccProviders(provider),
+				PreCheck:                  func() { testAccPreCheck(t, swaggerURL) },
+				PreventPostDestroyRefresh: true,
+				Steps: []resource.TestStep{
+					{Config: getFileContents(t, dir+"test_stage_1.tf")},
+					{
+						PreConfig: func() { apiLists(api, tc.holdLists) },
+						Config:    getFileContents(t, dir+"test_stage_2.tf"),
+						Check: func(s *terraform.State) error {
+							assert.Len(t, api.puts, 1)
+							assert.Equal(t, tc.expected("b"), api.puts[0], "ignore_changes named, attributes omitted")
+							return nil
+						},
+					},
+					{
+						Config: getFileContents(t, dir+"test_stage_3.tf"),
+						Check: func(s *terraform.State) error {
+							assert.Len(t, api.puts, 2)
+							assert.Equal(t, tc.expected("c"), api.puts[1], "no ignore_changes at all, attributes omitted")
+							return nil
+						},
+					},
+				},
+			})
+		})
+	}
+}

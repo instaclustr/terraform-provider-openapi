@@ -42,6 +42,10 @@ type SpecSchemaDefinitionProperty struct {
 	// IgnoreItemsOrder if set to true means that the array items order should be ignored
 	IgnoreItemsOrder bool
 
+	// MaxItems is the maximum number of items of an array property as declared by the OpenAPI document (maxItems), nil when
+	// the document does not declare it
+	MaxItems *int64
+
 	Required bool
 	// ReadOnly properties are included in responses but not in request
 	ReadOnly bool
@@ -490,4 +494,10 @@ func (s *SpecSchemaDefinitionProperty) getPropertyValueFromMap(mapItem map[strin
 		return mapItem[s.Name]
 	}
 	return mapItem[s.GetTerraformCompliantPropertyName()]
+}
+
+// holdsAtMostOneItem returns true for an array property whose OpenAPI definition declares maxItems 1: with a single item there
+// is nothing to pair when the item is compared with the API's item (INS-45117, FR-015 and FR-017)
+func (s *SpecSchemaDefinitionProperty) holdsAtMostOneItem() bool {
+	return s.Type == TypeList && s.MaxItems != nil && *s.MaxItems == 1
 }
