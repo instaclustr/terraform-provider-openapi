@@ -73,5 +73,6 @@ Use the stub in `tests/e2e/data/gray_box_test_data/ignore-changes-computed-list/
 3. Apply `test_stage_2.tf` (the attributes omitted and named in `ignore_changes`). Expected PUT: the API's `tieredStorage` and `twoFactorDelete` lists, and `"tagManagementEnabled": true` inside the data centre; never `[]`, never `false`, and an empty plan afterwards.
 4. Apply `test_stage_3.tf` (the same, without `ignore_changes`): the same request.
 5. Repeat with the API holding no list for `tieredStorage` and `twoFactorDelete`: the keys are not in the request.
+6. The data centre item also holds a computed list (`aws_settings`): with the API holding it the item carries the API's list, otherwise the key is not in the item.
+Which clusters the single-item rule covers depends on the CMAPI document: it applies when the `dataCentres` property of the resource's cluster definition declares `maxItems: 1`. In the document of 2026-12-11 that is Kafka, Kafka Connect, Kafka diskless, ClickHouse, OpenSearch, MongoDB, Couchbase, ZooKeeper and MCP gateway; it is not the case for Cassandra, Redis, Valkey, PostgreSQL and Cadence (a data centre list that can hold several items, or declares no limit; four of them are also flagged `x-terraform-ignore-order`), where an omitted `tag_management_enabled` inside `data_centre` is still sent as before.
 Run: `go test ./tests/e2e/ -run IgnoreChangesOmittedComputedList -count=1`.
-

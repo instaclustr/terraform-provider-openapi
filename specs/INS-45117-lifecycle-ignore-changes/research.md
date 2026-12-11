@@ -149,3 +149,9 @@ Not verified: the full existing e2e suite on Terraform 0.13.6 (only the `ignore_
 - Checks: unit and e2e suites pass (41 e2e tests), including the two `7471de73` tests; the `openapi` unit tests compile and pass on Go 1.17.13 after moving the build settings test (needs `debug.BuildInfo.Settings`, Go 1.18) to `engine_version_settings_test.go` behind a `go1.18` build tag; gofmt, go vet and golint clean, gosec at the baseline; `TestAcc_IgnoreChanges*` on Terraform 0.13.6: 19 of 19 pass (the amd64 build under Rosetta, SHA-256 checked), including the new test.
 - Not verified: a real CMAPI (what it does with `[]` and with a missing `twoFactorDelete`), and the scalar case where the API holds null (T103).
 
+## Coverage of the single-item rule in the real CMAPI document (2026-12-11, T123, T124)
+
+- Of the 29 cluster definitions whose data centre list holds `tagManagementEnabled`, 17 declare `maxItems: 1` on `dataCentres`. Among the create definitions the single-item rule covers ClickHouse, OpenSearch (and Portal26), Kafka v2 and v3, Kafka diskless, Kafka Connect, MongoDB, MCP gateway, ZooKeeper and Couchbase; it does not cover Cassandra, Redis, Valkey, PostgreSQL (`maxItems` 2 or not declared) and Cadence (not declared), which can hold several data centres. The `Update` definitions of several types declare no limit, but the resource is built from the create definition.
+- A computed list inside the single data centre item (`aws_settings`, `x-insta-unchangeable`) was probed first and then pinned by `TestUpdateOmittedComputedListInsideSingleItem` and the `awsSettings` case of `TestAcc_IgnoreChangesOmittedComputedList`; with the single-item walk disabled both fail, so they do test the rule.
+- Open decision: whether to cover the five uncovered cluster types later (T125).
+
