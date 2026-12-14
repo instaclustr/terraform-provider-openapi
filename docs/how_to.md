@@ -1065,6 +1065,119 @@ and saving the state of the property.
 - Use case 3: If the remote value for the property `members` contained a shorter list than items in the tf input (eg: `{"members":["user3", "user1"}`) then state saved for the property would contain only the matching elements between the input and remote. That is: ``members = ["user1", "user3"]``
 - Use case 4: If the remote value for the property `members` contained the same list size as the items in the tf input but some elements inside where updated (eg: `{"members":["user1", "user5", "user9"]}`) then state saved for the property would contain the matching elements  between the input and output and also keep the remote values. That is: ``members = ["user1", "user5", "user9"]``
 
+###### <a name="lifecycleIgnoreChanges">Terraform lifecycle ignore_changes</a>
+
+Terraform's `lifecycle { ignore_changes = [...] }` meta-argument is supported for any attribute of a resource created from
+the OpenAPI document, including attributes inside nested objects and lists (for instance `ignore_changes = [settings[0].size]`)
+and `ignore_changes = all`. It lets users keep an attribute out of Terraform's management, typically because it is also
+changed outside of Terraform (for example in a console or by another tool), while the rest of the resource is still updated.
+
+Given the following terraform snippet where `node_size` is ignored:
+
+````
+resource "openapi_cdn_v1" "my_cdn" {
+  label     = "b"
+  node_size = "large"
+  lifecycle {
+    ignore_changes = [node_size]
+  }
+}
+````
+
+When the resource is updated (for instance, only `label` changes):
+
+- Terraform does not show differences for `node_size` in the plan.
+- The update request (PUT) sent to the API carries, for `node_size`, the value the API currently holds (read right before the update), never the value in the configuration. A change made to `node_size` outside of Terraform is therefore preserved, also when the apply runs with `-refresh=false`.
+- The same applies when the attribute is not set in the configuration at all, as long as it is not computed by the API.
+- Attributes marked `x-terraform-immutable` that are ignored do not abort the update, and are sent with the API value.
+- If the API does not return a value for an ignored attribute (for example write only or sensitive properties) the value stored in the Terraform state is sent instead.
+- If every difference is ignored, Terraform plans no changes and no update request is sent.
+
+Resources that do not use `ignore_changes` are not affected. Removing an attribute from `ignore_changes` makes Terraform manage it again,
+so the next plan shows the difference and the next apply sends the configured value.
+
+Lists flagged with `x-terraform-ignore-order` that hold objects (for example `ignore_changes = [data_centre[0].tag[1].value]`):
+items cannot be matched by position, so the provider pairs each configured item with the prior item that shares its unchanged
+attributes (for a tag, its `key`). Only the ignored attribute of that item keeps the API's current value, every other item and
+attribute of the list is sent as configured, and a reorder alone is not a difference. When an ignored item cannot be paired
+with exactly one prior item (for example both its `key` and its `value` are ignored, or the list has a different number of items
+in the configuration and in the plan), the API's current list is kept as a whole and a warning naming the list is logged.
+Because the provider keeps an item that was modified outside Terraform at the end of the list in the state, list the ignored
+item last: the index in `ignore_changes` refers to the position in your configuration.
+
+Several data centres (or any other items of such a list): list each index you want to ignore, because Terraform does not accept
+`[*]` in `ignore_changes`. For example `ignore_changes = [data_centre[0].node_size, data_centre[1].node_size]` keeps the API's
+`node_size` of each data centre, and `ignore_changes = [data_centre[1]]` keeps the API's version of every attribute of the second
+data centre (its tags included) that differs between the configuration and the plan, while the other data centres still
+receive their configured changes in the same apply. Each index is paired with its own prior item (for a data centre, by its
+unchanged attributes such as `name`). If an item cannot be paired, for example because its `name` was also changed, the API's
+whole `data_centre` list is kept and a single warning naming the list is logged.
+
+Attributes with a default value: when an attribute that has a `default` in the OpenAPI document is removed from the configuration,
+Terraform plans to set it back to its default and the update now sends that default, whatever the API currently holds. This applies
+to every update, not only to resources that use `ignore_changes`. Before, the update sent an empty value for the attribute and the
+next plan showed the same difference again. For an attribute `tier` with the default `standard` that was `premium` and is now
+removed from the configuration:
+
+| Update request body | Before | Now |
+|---|---|---|
+| `tier` removed from the configuration | `{"label":"b","tier":""}` | `{"label":"b","tier":"standard"}` |
+
+`ignore_changes` is not needed (and not interpreted by the provider) for an omitted attribute that has a default: it is never
+treated as an ignored attribute. If it is listed in `ignore_changes` anyway, Terraform keeps the value from the last refresh in
+the plan and that value is sent, so a change made in the console is kept when the plan is made after a refresh; with
+`-refresh=false` the value stored in the state is sent instead.
+
+Attributes computed by the API: an attribute marked `x-terraform-computed` (for example `tieredStorage` or `tagManagementEnabled`)
+that is missing from the configuration is left unchanged by the update: the request carries the value the API currently holds,
+read just before the update, and never `false`, `0` or an empty value. This applies to every update, with or without
+`ignore_changes` (Terraform plans the same value in both cases, so listing these attributes in `ignore_changes` is not needed).
+Before, an omitted `tieredStorage` that was `true` on the cluster was sent as `false` and CMAPI rejected the update:
+
+| Update request body | Before | Now |
+|---|---|---|
+| `tieredStorage` and `tagManagementEnabled` omitted, cluster has both `true` | `{"label":"b","tieredStorage":false,"tagManagementEnabled":false}` | `{"label":"b","tieredStorage":true,"tagManagementEnabled":true}` |
+
+A value set in the configuration is sent as written. The rule covers attributes at the top level of the resource, inside nested
+objects and inside the single item of a list that can hold only one item (`maxItems: 1` in the OpenAPI document), such as
+`tag_management_enabled` inside `data_centre` of a Kafka cluster. Computed attributes inside the items of a list that can hold
+several items keep their previous behavior, as those items can be added, removed or moved and cannot be paired with the API's
+items reliably.
+
+Which clusters this covers depends on the CMAPI document, not on the provider: it applies when the `dataCentres` property of the
+resource's cluster definition declares `maxItems: 1`. In the CMAPI document of 2026-12-11 that is the case for Kafka, Kafka
+Connect, Kafka diskless, ClickHouse, OpenSearch, MongoDB, Couchbase, ZooKeeper and MCP gateway clusters. It is **not** the case for
+Cassandra, Redis, Valkey, PostgreSQL and Cadence clusters, whose data centre list can hold several items (or does not declare a
+limit; for Cassandra, Redis, Valkey and Cadence it is also flagged `x-terraform-ignore-order`). For those, a computed attribute
+inside `data_centre` that is omitted from the configuration, such as `tag_management_enabled`, is still sent as before. To check
+a resource, search the CMAPI document (`/cluster-management/v2/swagger-for-terraform.yaml`) for the `dataCentres` property of its
+create definition and look for `maxItems`.
+
+Lists computed by the API: a list marked `x-terraform-computed` that is omitted from the configuration (for example
+`tiered_storage`, `two_factor_delete` or `client_telemetry` of a Kafka cluster) is no longer sent as an empty list. The update
+sends the list the API currently holds, read just before the update, or leaves the key out of the request when the API holds no
+list. As above, this applies to every update, with or without `ignore_changes`, because Terraform plans the same prior list in
+both cases and the provider does not receive the `ignore_changes` list. A list written in the configuration is sent as written.
+
+| Update request body | Before | Now |
+|---|---|---|
+| `tiered_storage` and `two_factor_delete` omitted, the API holds both | `{"label":"b","tieredStorage":[],"twoFactorDelete":[]}` | `{"label":"b","tieredStorage":[{...}],"twoFactorDelete":[{...}]}` with the lists the API holds |
+| the same lists omitted, the API holds none | `{"label":"b","tieredStorage":[],"twoFactorDelete":[]}` | `{"label":"b"}` |
+| `data_centre[0].tag_management_enabled` omitted, the API holds `true` | `{"dataCentres":[{"name":"dc1","tagManagementEnabled":false}]}` | `{"dataCentres":[{"name":"dc1","tagManagementEnabled":true}]}` |
+
+Attributes that the API does not hold: when an attribute listed in `ignore_changes` has no value in the API (for example it was
+never set, and it is now added to the configuration with `ignore_changes` on it), the update leaves it out of the request. The
+value written in the configuration is not sent, and neither is `null`, an empty value or `false`. The same applies to a nested
+object that the API does not hold. A value the API does hold, an empty string, `false` or `0` included, is sent as it is. Before,
+the configured value was sent in these cases, which is what `ignore_changes` is meant to prevent:
+
+| Update request body | Before | Now |
+|---|---|---|
+| `description = "foo"` in the configuration, listed in `ignore_changes`, the API has no `description` | `{"label":"b","description":"foo"}` | `{"label":"b"}` |
+
+Properties that the API never returns (sensitive or write-only) keep sending the value stored in the state. If CMAPI rejects a
+request that leaves a field out, report it: sending `null` is the alternative.
+
 ##### <a name="propertyUseCasesSupport">Property use cases</a>
 
 Properties can be defined with different behaviours and constraints. As far as properties for definitions go, the following 
