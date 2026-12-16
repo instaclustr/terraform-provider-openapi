@@ -12,7 +12,7 @@ For each writable property P of a resource being updated, with `Remote(P)` the v
 | set (nested object) | no object (ignore_changes on a nested object) | the API object when it holds one; none: the object is left out of the request (FR-016) |
 | set | unknown | Config(P) |
 | null | known, non-null, attribute not computed and without a default value (ignore_changes on an omitted attribute) |
-| null | known, attribute computed by the API (optional computed, no default), at the top level, in a nested object or in the single item of a list with `maxItems` 1 | Remote(P); if the API returned none, Plan(P): never an empty or zero value (FR-015) |
+| null | known, attribute computed by the API (optional computed, no default), at the top level, in a nested object or in the single item of a list with `maxItems` 1 | Remote(P); if the API holds none, Plan(P), the value stored in the state (clarification 2026-12-16): never an empty or zero value in place of a value the API holds (FR-015) |
 | omitted list (empty in the configuration) | known list, attribute computed by the API, at the top level, in a nested object or in the single item of a list with `maxItems` 1 | Remote(P) when the API holds a list; the key is left out when the API holds none; never `[]` (FR-017) |
 | null | the attribute's default value (attribute with a default removed from the configuration) | Plan(P), the default: not ignored, the API's value is not used (FR-014) | Remote(P); if the API returned none, Plan(P) |
 | null | any other | unchanged behaviour |
