@@ -401,3 +401,28 @@ Provider server started; to attach Terraform, set TF_REATTACH_PROVIDERS to the f
 ^C{"@level":"error","@message":"grpc server","@timestamp":"2021-01-17T19:56:25.506124-08:00","error":"accept unix /var/folders/jh/lchbr1q95j73zwdy9_821qg40000gn/T/plugin768483034: use of closed network connection"}
 
 ````
+
+## Which OpenAPI provider engine version is in my provider build?
+
+Providers built on top of this engine (for example the Instaclustr provider, which pins the engine with a `replace` statement in its
+`go.mod`) write one debug line when the provider starts, saying which version of the engine is compiled into the binary. Run any
+Terraform command with debug logging and search for the prefix `OpenAPI provider engine:`:
+
+````
+$ TF_LOG=DEBUG terraform plan 2>&1 | grep "OpenAPI provider engine"
+````
+
+The line is never written at the default log level. It shows one value, the version that was pinned, exactly as it is written in
+the wrapper's `replace` statement (or the required version when nothing is replaced):
+
+| Build | Line |
+|-------|------|
+| `replace` to a pushed commit | `[DEBUG] OpenAPI provider engine: version=v3.0.1-0.20261209043541-328aa771c359` |
+| released version, no `replace` | `[DEBUG] OpenAPI provider engine: version=v3.0.0` |
+| `replace` to a local folder | `[DEBUG] OpenAPI provider engine: version=(devel)` |
+| the engine's own binary | `[DEBUG] OpenAPI provider engine: version=(devel)` |
+| build information not available | `[DEBUG] OpenAPI provider engine: version=unknown` |
+
+For a pushed commit the last 12 characters of the pseudo-version are the commit hash, and the commit must contain this line for it
+to appear. A local folder has no version, so only `(devel)` is shown.
+`go version -m <provider binary>` shows the pinned module, or the local folder, without running the provider.
